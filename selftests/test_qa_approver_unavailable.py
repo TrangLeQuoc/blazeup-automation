@@ -24,8 +24,7 @@ import pytest
 
 from api_clients.blazeup.admin.partner.sa_deals_client import SaDealsClient
 from api_clients.blazeup.admin.partner.sa_partners_client import SaPartnersClient
-from pytest_support.approval import BlockedApprover
-from pytest_support.fixtures import login_qa_approver
+from pytest_support.approval import BlockedApprover, login_qa_approver
 from pytest_support.seeding import seed_partner
 
 _SKIPPED = pytest.skip.Exception
