@@ -101,11 +101,22 @@ jobs:
             # approving its own partner/deal, so every test that approves is BLOCKED without it.
             echo "ADMIN2_EMAIL=${{ secrets.ADMIN2_EMAIL }}"
             echo "ADMIN2_PASSWORD=${{ secrets.ADMIN2_PASSWORD }}"
+            # Third SA = a second approver, for chains of 2 (SA_PARTNER_MODULE_004–006).
+            echo "ADMIN3_EMAIL=${{ secrets.ADMIN3_EMAIL }}"
+            echo "ADMIN3_PASSWORD=${{ secrets.ADMIN3_PASSWORD }}"
             echo "PARTNER_BASE_URL=${{ secrets.PARTNER_BASE_URL }}"
-            echo "PARTNER_EMAIL=${{ secrets.PARTNER_EMAIL }}"
-            echo "PARTNER_PASSWORD=${{ secrets.PARTNER_PASSWORD }}"
+            echo "PARTNER_CHANNEL_EMAIL=${{ secrets.PARTNER_CHANNEL_EMAIL }}"
+            echo "PARTNER_CHANNEL_PASSWORD=${{ secrets.PARTNER_CHANNEL_PASSWORD }}"
             # Partner portal 2FA: base32 TOTP key — login (UI + API) fails without it.
-            echo "PARTNER_TOTP_SECRET=${{ secrets.PARTNER_TOTP_SECRET }}"
+            echo "PARTNER_CHANNEL_TOTP_SECRET=${{ secrets.PARTNER_CHANNEL_TOTP_SECRET }}"
+            # Second fixed portal account, type Referral — its TCs are BLOCKED without it.
+            echo "PARTNER_REFERRAL_EMAIL=${{ secrets.PARTNER_REFERRAL_EMAIL }}"
+            echo "PARTNER_REFERRAL_PASSWORD=${{ secrets.PARTNER_REFERRAL_PASSWORD }}"
+            echo "PARTNER_REFERRAL_TOTP_SECRET=${{ secrets.PARTNER_REFERRAL_TOTP_SECRET }}"
+            # Fixed non-admin (Viewer) account — its role TCs are BLOCKED without it.
+            echo "PARTNER_VIEWER_EMAIL=${{ secrets.PARTNER_VIEWER_EMAIL }}"
+            echo "PARTNER_VIEWER_PASSWORD=${{ secrets.PARTNER_VIEWER_PASSWORD }}"
+            echo "PARTNER_VIEWER_TOTP_SECRET=${{ secrets.PARTNER_VIEWER_TOTP_SECRET }}"
             # Deal-win provisioning TC: a REAL tenant-admin mailbox (TC is SKIPPED without it).
             echo "PROVISION_ADMIN_EMAIL=${{ secrets.PROVISION_ADMIN_EMAIL }}"
             echo "PROVISION_ADMIN_FIRST_NAME=${{ secrets.PROVISION_ADMIN_FIRST_NAME }}"

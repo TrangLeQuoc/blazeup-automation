@@ -25,6 +25,10 @@ _PARTNER_USERS_PATH = "/sa-partners-api/v1/sa/partner-users"
 _CERTIFICATIONS_PATH = "/sa-partners-api/v1/sa/certifications"  # SA-wide cert list
 _TERRITORIES_PATH = "/sa-partners-api/v1/sa/territories"
 _ATTRIBUTIONS_PATH = "/sa-partners-api/v1/sa/partner-attributions"  # SA-wide, every partner
+# Platform-wide approval-chain defaults (partner / deal / commission) — one document.
+_APPROVAL_SETTINGS_PATH = "/sa-partners-api/v1/sa/approval-settings"
+# Who works with which client tenant, by relationship type (reseller / implementation / referral).
+_CLIENT_RELATIONSHIPS_PATH = "/sa-partners-api/v1/sa/partner-client-relationships"
 
 
 class PartnerListResponse(BaseModel):
@@ -70,6 +74,10 @@ class PartnerWriteResponse(BaseModel):
 
 class SaPartnersClient(BaseClient):
     """Client for SA-side partner management endpoints (sa-partners-api)."""
+
+    # Exposed so an access-control TC can aim a NON-SA token at this SA route (the same
+    # pattern as PartnerPortalClient.AUTH_ME_PATH) without spelling the path in a test.
+    PARTNER_ANALYTICS_PATH = "/sa-partners-api/v1/sa/partner-analytics"
 
     # The approval chain forbids the REQUESTER from approving its own partner, and this is
     # the client that creates them. The fixture layer attaches the QA approver (a second SA)
@@ -284,6 +292,26 @@ class SaPartnersClient(BaseClient):
             timeout=SETUP_HTTP_TIMEOUT_S,
         )
 
+    async def reactivate_partner(
+        self,
+        partner_id: str,
+        *,
+        reason: str,
+        expected_status: int | tuple[int, ...] | None = (200, 201),
+    ) -> httpx.Response:
+        """POST reactivate a SUSPENDED partner (back to active) — what SA UI "Reactivate" calls.
+
+        Route read from the Playwright trace of PARTNER_UI_SA_PARTNER_MODULE_016 (2026-11-27);
+        it is not in the saved Swagger snapshot.
+        """
+        return await self.post(
+            f"{_PARTNERS_PATH}/{partner_id}/reactivate",
+            json={"reason": reason},
+            expected_status=expected_status,
+            max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+            timeout=SETUP_HTTP_TIMEOUT_S,
+        )
+
     async def change_tier(
         self,
         partner_id: str,
@@ -403,6 +431,23 @@ class SaPartnersClient(BaseClient):
         """
         return await self.post(
             f"{_PARTNER_USERS_PATH}/{user_id}/unlock",
+            json={},
+            expected_status=expected_status,
+        )
+
+    async def cancel_partner_user_invitation(
+        self,
+        user_id: str,
+        *,
+        expected_status: int | tuple[int, ...] | None = 200,
+    ) -> httpx.Response:
+        """POST cancel a pending invitation, SA-side — the user is removed entirely.
+
+        Only a user still ``pending_activation`` (or with an expired invite) can be cancelled;
+        it is the one way to clean up a test invite (measured 2026-11-02: 200, user gone).
+        """
+        return await self.post(
+            f"{_PARTNER_USERS_PATH}/{user_id}/cancel-invitation",
             json={},
             expected_status=expected_status,
         )
@@ -692,6 +737,149 @@ class SaPartnersClient(BaseClient):
             f"{_ATTRIBUTIONS_PATH}/{attribution_id}", expected_status=expected_status
         )
 
+    async def get_partner_analytics(
+        self,
+        *,
+        params: dict[str, Any] | None = None,
+        expected_status: int | tuple[int, ...] | None = 200,
+    ) -> httpx.Response:
+        """GET the SA partner-programme analytics — one aggregated read for the Analytics page.
+
+        Query: ``topLimit`` (1–50, default 10), ``from`` (INCLUSIVE) and ``to`` (EXCLUSIVE),
+        each ``YYYY-MM-DD`` or an ISO date-time WITH an offset. Measured 2026-10-20:
+
+        * ``scopes`` says which figures follow the range — deals and pending commissions do
+          (by created date); partners, top partners and clawback exposure are a snapshot of
+          "now" and do not move with it.
+        * money is reported PER CURRENCY (``wonAcvByCurrency``, ``commissions.byCurrency``)
+          with no exchange-rate conversion, so rows must never be added together. Won deals
+          with no stored currency (everything before PR #148) form a ``currency: null`` row.
+        * rates are fractions 0–1 rounded to 4 decimals, ``null`` when the denominator is 0.
+
+        It scans every partner and deal, so it carries the setup SLA rather than the
+        per-call default.
+        """
+        return await self.get(
+            self.PARTNER_ANALYTICS_PATH,
+            params=params,
+            expected_status=expected_status,
+            max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+            timeout=SETUP_HTTP_TIMEOUT_S,
+        )
+
+    async def disable_partner_user(
+        self,
+        user_id: str,
+        *,
+        reason: str,
+        expected_status: int | tuple[int, ...] | None = 200,
+    ) -> httpx.Response:
+        """POST disable a partner portal user from the SA side.
+
+        ``reason`` is mandatory and audited (max 2,000 chars); an empty or missing one is
+        400. Measured 2026-10-16: the user's ``status`` becomes ``suspended`` and every
+        session it holds dies at once — the next request answers 401 "Partner session is no
+        longer valid". A ghost and a malformed id both answer 404, so the route is no
+        existence oracle. Repeating the call is accepted (200), not 409.
+        """
+        return await self.post(
+            f"{_PARTNER_USERS_PATH}/{user_id}/disable",
+            json={"reason": reason},
+            expected_status=expected_status,
+            max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+            timeout=SETUP_HTTP_TIMEOUT_S,
+        )
+
+    async def raw_disable_partner_user(
+        self,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """Raw POST disable — the body is passed through verbatim for the negative cases."""
+        return await self.post(
+            f"{_PARTNER_USERS_PATH}/{user_id}/disable",
+            json=payload,
+            expected_status=expected_status,
+        )
+
+    async def enable_partner_user(
+        self,
+        user_id: str,
+        *,
+        reason: str | None = None,
+        expected_status: int | tuple[int, ...] | None = 200,
+    ) -> httpx.Response:
+        """POST re-enable a disabled partner portal user from the SA side.
+
+        ``reason`` is OPTIONAL here (unlike disable). Enabling does NOT sign the user back
+        in — the sessions killed by the disable stay dead and the user must log in again.
+        """
+        return await self.post(
+            f"{_PARTNER_USERS_PATH}/{user_id}/enable",
+            json={} if reason is None else {"reason": reason},
+            expected_status=expected_status,
+            max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+            timeout=SETUP_HTTP_TIMEOUT_S,
+        )
+
+    async def transfer_attribution(
+        self,
+        attribution_id: str,
+        *,
+        target_partner_id: str,
+        reason: str,
+        approved_by: str,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """POST move an ACTIVE attribution (a client tenant) to another partner.
+
+        ``TransferAttributionDto`` (origin/v26 2026-11-04): ``targetPartnerId``; ``reason``
+        10..500 chars; ``approvedBy`` a second SA user, NOT the caller (two-eye). Refused: a
+        non-ACTIVE attribution, the partner it already has, a frozen target. On success the
+        partner changes, the history gains an entry, ``dealId`` is dropped and the client
+        relationships are re-synced.
+        """
+        return await self.post(
+            f"{_ATTRIBUTIONS_PATH}/{attribution_id}/transfer",
+            json={
+                "targetPartnerId": target_partner_id,
+                "reason": reason,
+                "approvedBy": approved_by,
+            },
+            expected_status=expected_status,
+        )
+
+    async def terminate_attribution(
+        self,
+        attribution_id: str,
+        *,
+        reason: str,
+        approved_by: str,
+        expected_status: int | tuple[int, ...] | None = (200, 201),
+    ) -> httpx.Response:
+        """POST terminate an ACTIVE attribution — the ONLY way to release a client tenant.
+
+        Two-eye: ``approvedBy`` is a second SA user and MUST differ from the caller, so pass
+        the QA approver's id (the same account the approval chain uses).
+
+        ORDER MATTERS AND IS NOT RECOVERABLE. Terminate while the partner is still ACTIVE.
+        Once the partner is soft-deleted it is ``suspended``, and every attribution mutation
+        answers ``409 "Partner is suspended; attribution mutations are frozen until it is
+        reactivated"`` — and there is NO reactivate route (``PATCH /partners/{id}`` rejects
+        ``status``), so the attribution is stranded for good. Measured 2026-10-15: terminate
+        first → 201 and ``status='terminated'``, after which the SAME tenant can be attached
+        again; delete first → stranded.
+        """
+        return await self.post(
+            f"{_ATTRIBUTIONS_PATH}/{attribution_id}/terminate",
+            json={"reason": reason, "approvedBy": approved_by},
+            expected_status=expected_status,
+            max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+            timeout=SETUP_HTTP_TIMEOUT_S,
+        )
+
     async def list_audit_logs(
         self,
         *,
@@ -778,4 +966,42 @@ class SaPartnersClient(BaseClient):
         """Raw GET audit-log by id for negative tests — returns the response unvalidated."""
         return await self.get(
             f"/sa-partners-api/v1/sa/audit-logs/{log_id}", expected_status=expected_status
+        )
+
+    # -- approval settings (platform-wide defaults) ------------------------------------------
+
+    async def get_approval_settings(
+        self, *, expected_status: int | tuple[int, ...] | None = 200
+    ) -> httpx.Response:
+        """GET the approval-chain defaults: ``{partner, deal, commission, updatedBy, updatedAt}``.
+
+        Each rule is ``{requiredApprovers, defaultApprovers[]}``; ``deal`` also carries
+        ``conflictResolver.defaultResolverId`` and ``markWonApprover.defaultApproverId``.
+        """
+        return await self.get(_APPROVAL_SETTINGS_PATH, expected_status=expected_status)
+
+    async def put_approval_settings(
+        self, body: dict[str, Any], *, expected_status: int | tuple[int, ...] | None = None
+    ) -> httpx.Response:
+        """PUT (REPLACE) the approval-chain defaults. Global: a test restores what it read.
+
+        Applies only to partners / deals / commissions created afterwards. ``requiredApprovers``
+        0..10 with exactly that many ``defaultApprovers`` (0 turns the chain off — automation
+        never sends 0).
+        """
+        return await self.put(_APPROVAL_SETTINGS_PATH, json=body, expected_status=expected_status)
+
+    async def list_client_relationships(
+        self,
+        *,
+        params: dict[str, Any] | None = None,
+        expected_status: int | tuple[int, ...] | None = 200,
+    ) -> httpx.Response:
+        """GET partner ↔ client-tenant relationships (SA only).
+
+        ``clientTenantId`` or ``partnerId`` is required; ``relationshipType``, ``status``,
+        ``page``, ``limit`` (1..100) narrow it.
+        """
+        return await self.get(
+            _CLIENT_RELATIONSHIPS_PATH, params=params, expected_status=expected_status
         )

@@ -2,6 +2,7 @@
 
 import asyncio
 import json as _json
+import sys
 import time
 from contextlib import suppress
 from typing import Any, TypeVar
@@ -43,6 +44,39 @@ _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 # the tight per-client SLA still applies to the actual call under test (e.g. reads).
 SETUP_RESPONSE_TIME_MS = 45_000
 SETUP_HTTP_TIMEOUT_S = 60.0
+
+
+# Thin HTTP wrappers on BaseClient — never the ACTION behind a call, so the
+# caller-walk below skips them and keeps looking for the real endpoint method.
+_HTTP_WRAPPERS = frozenset({"request", "get", "post", "put", "patch", "delete", "head", "options"})
+# How many frames up to search before giving up (a client method is 1-3 frames away).
+_CALLER_SEARCH_DEPTH = 12
+
+
+def _caller_action() -> str:
+    """Name what a request is DOING, derived from the client method that issued it.
+
+    A step that performs several calls (``Setup: create a partner + pick a published
+    billing plan`` issues four) used to log four bare URLs, so the reader could not tell
+    which call served which purpose. The endpoint method already carries that meaning in
+    its name, so it is read off the stack and printed:
+
+        create_partner              -> "create partner"
+        set_partner_approval_config -> "set partner approval config"
+        raw_register_deal           -> "register deal"
+
+    Returns "" when a test calls ``client.get(...)`` directly (no endpoint method to
+    name) — the log then reads exactly as it did before.
+    """
+    frame = sys._getframe(1)
+    for _ in range(_CALLER_SEARCH_DEPTH):
+        if frame is None:
+            break
+        name = frame.f_code.co_name
+        if name not in _HTTP_WRAPPERS and isinstance(frame.f_locals.get("self"), BaseClient):
+            return name.removeprefix("raw_").replace("_", " ").strip()
+        frame = frame.f_back
+    return ""
 
 
 def _mask(obj: Any) -> Any:
@@ -148,6 +182,7 @@ class BaseClient:
         expected_status: int | tuple[int, ...] | None = None,
         schema: type[SchemaT] | None = None,
         max_response_time_ms: int | None = None,
+        note: str | None = None,
         **kwargs: Any,
     ) -> httpx.Response | SchemaT:
         """Send a request, assert response time + optional status/schema.
@@ -164,6 +199,11 @@ class BaseClient:
         slow-but-successful precondition on staging does not fail the test under
         assertion. An httpx ``timeout=`` in kwargs likewise overrides the transport
         timeout for the call.
+
+        ``note`` labels what the call is DOING in the log and the Allure attachments
+        ("create partner"). Omit it and the label is derived from the endpoint method
+        that issued the call (see :func:`_caller_action`); pass it only where that name
+        is not descriptive enough.
         """
         sla_ms = (
             max_response_time_ms if max_response_time_ms is not None else self.max_response_time_ms
@@ -187,7 +227,12 @@ class BaseClient:
         # when there was a body made those steps read as "response only".
         body = kwargs.get("json", kwargs.get("data"))
         params = kwargs.get("params")
-        logger.info("→ REQUEST  {} {}", method.upper(), endpoint)
+        # What this call DOES, so a multi-call step is readable call-by-call.
+        action = note if note is not None else _caller_action()
+        tag = f"{action} · " if action else ""
+        logger.info(
+            "→ REQUEST  {} {}{}", method.upper(), endpoint, f"   — {action}" if action else ""
+        )
         logger.info("    body  : {}", _preview(body) if body is not None else "(none)")
         logger.info("    query : {}", _preview(params) if params else "(none)")
 
@@ -199,7 +244,7 @@ class BaseClient:
             req_doc["payload"] = body
         if params:
             req_doc["params"] = params
-        _attach(f"→ {method.upper()} {endpoint} (request)", req_doc)
+        _attach(f"→ {tag}{method.upper()} {endpoint} (request)", req_doc)
 
         # Idempotent methods retry on 5xx/transport errors; POST/PATCH run once
         # so a retry can never double-create a resource.
@@ -225,9 +270,10 @@ class BaseClient:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             response.extensions["elapsed_ms"] = elapsed_ms
             logger.info(
-                "← RESPONSE {} ({}ms)  [{} {}]",
+                "← RESPONSE {} ({}ms)  [{}{} {}]",
                 response.status_code,
                 elapsed_ms,
+                tag,
                 method.upper(),
                 endpoint,
             )
@@ -242,7 +288,7 @@ class BaseClient:
         # Echo the response body (masked + truncated) so the result is visible.
         logger.info("    body  : {}", _response_preview(response))
         _attach_response(
-            f"← {method.upper()} {endpoint} | {response.status_code} (response)", response
+            f"← {tag}{method.upper()} {endpoint} | {response.status_code} (response)", response
         )
 
         elapsed_ms = response.extensions["elapsed_ms"]

@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,21 +18,25 @@ import pytest_asyncio
 from faker import Faker
 from loguru import logger
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from api_clients.base_client import SETUP_RESPONSE_TIME_MS
 from api_clients.blazeup.admin.auth_client import AuthClient
 from api_clients.blazeup.admin.partner.sa_commissions_client import SaCommissionsClient
 from api_clients.blazeup.admin.partner.sa_deals_client import SaDealsClient
 from api_clients.blazeup.admin.partner.sa_partners_client import SaPartnersClient
+from api_clients.blazeup.admin.sa_tenants_client import SaTenantsClient
 from api_clients.blazeup.partner.auth_client import PartnerAuthClient
 from config.settings import Settings, get_settings
 from pages.blazeup.partner.login_page import PartnerLoginPage
 from pytest_support.approval import ApproverLogin, BlockedApprover, assign_single_approver
 from pytest_support.seeding import seed_partner
 from utils.helpers import blocked_reason, require_credentials
+from utils.iap_session import IAP_RUN_HINT, iap_cookies, is_iap_redirect
 from utils.login_helpers import login_api, login_ui
 from utils.partner_portal import portal_client
 from utils.screenshot_on_fail import attach_screenshot
+from utils.test_members import partner_id_of
 from utils.ui_cleanup import SaCleanup
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -250,6 +254,7 @@ async def _create_browser_context(
     result_dir: Path,
     base_url: str | None = None,
     viewport: dict | None = None,
+    storage_state: dict | None = None,
 ) -> tuple[Browser, BrowserContext]:
     """Launch a browser and create a context.
 
@@ -259,11 +264,13 @@ async def _create_browser_context(
         result_dir:     Artifact directory for video recording.
         base_url:       Context base URL (defaults to the SA app).
         viewport:       Override the configured viewport (e.g. the 375×812 mobile size).
+        storage_state:  Cookies/localStorage to start from — only the SA session relay
+                        (``_sa_ui_session``) passes it, with the state the PREVIOUS test
+                        left behind, never a fixed snapshot.
 
-    No storage-state / sessionStorage seeding: every UI fixture logs in inside its own
-    context. The partner portal's ``pp_refresh_token`` is single-use, so a captured session
-    replayed into another context was refused (2026-10-09) — the parameters that carried it
-    were removed with the snapshot mechanism.
+    No fixed storage-state snapshot: the partner portal's ``pp_refresh_token`` is
+    single-use, so a captured session replayed into another context was refused
+    (2026-10-09), and stgsa rotates its refresh cookie the same way.
 
     Returns:
         ``(Browser, BrowserContext)`` — both must be closed by the caller.
@@ -286,7 +293,13 @@ async def _create_browser_context(
         "record_video_dir": str(result_dir / "videos"),
         "record_video_size": vp,  # match the viewport so the video has no dead margin
     }
+    if storage_state:
+        context_options["storage_state"] = storage_state
     context = await browser.new_context(**context_options)
+    if not storage_state and (cookies := iap_cookies()):
+        # stgsa sits behind Google IAP (2026-11-26): start from the saved IAP session. A
+        # relayed state already carries it (newer), so it is only added to a fresh context.
+        await context.add_cookies(cookies)
     await context.tracing.start(screenshots=True, snapshots=True, sources=True)
     return browser, context
 
@@ -296,20 +309,29 @@ async def _save_page_artifacts(
     request: pytest.FixtureRequest,
     result_dir: Path,
 ) -> None:
-    """Take a screenshot (pass or fail) and attach it to the run artifacts."""
+    """Take a screenshot (pass or fail) and attach it to the run artifacts.
+
+    Best-effort: a page that never finished loading makes ``screenshot`` time out
+    ("waiting for fonts to load…"). That must not replace the test's own verdict — a
+    BLOCKED login turned into a FAILED TimeoutError that way (12060701, 2026-10-29) — nor
+    skip the trace/video/browser cleanup that runs after this.
+    """
     report = getattr(request.node, "rep_call", None)
     status = "failed" if report and report.failed else "passed"
     timestamp = datetime.now().strftime("%H%M%S")
     safe_name = request.node.name.replace("/", "_").replace("\\", "_")
     screenshot_name = f"{safe_name}_{status}_{timestamp}"
-    if status == "failed":
-        await attach_screenshot(
-            page_obj, screenshot_name, output_dir=str(result_dir / "screenshots")
-        )
-    else:
-        screenshot_path = result_dir / "screenshots" / f"{screenshot_name}.png"
-        await page_obj.screenshot(path=str(screenshot_path), full_page=True)
-        logger.info("Saved final screenshot to {}", screenshot_path)
+    try:
+        if status == "failed":
+            await attach_screenshot(
+                page_obj, screenshot_name, output_dir=str(result_dir / "screenshots")
+            )
+        else:
+            screenshot_path = result_dir / "screenshots" / f"{screenshot_name}.png"
+            await page_obj.screenshot(path=str(screenshot_path), full_page=True)
+            logger.info("Saved final screenshot to {}", screenshot_path)
+    except Exception as exc:  # noqa: BLE001 — evidence only, never the verdict
+        logger.warning("Final screenshot skipped — {}", str(exc).splitlines()[0])
 
 
 async def _rename_video(video, request: pytest.FixtureRequest, result_dir: Path) -> None:
@@ -389,43 +411,82 @@ async def page(
 # ---------------------------------------------------------------------------
 
 
-@pytest_asyncio.fixture
-async def authenticated_page(
+# The stgsa session each SA account left behind at the end of its last test, keyed by email.
+# stgsa caps sign-ins ("Too many sign-in attempts. Try again in a few minutes." — 8 of 14 SA
+# UI TCs BLOCKED on 2026-11-04), so a run cannot afford one login per test. The refresh
+# cookie is single-use, so a FIXED snapshot dies after its first use — but tests run one at
+# a time, so the state a test ends with (holding the newest cookie) is valid for the next.
+_SA_SESSION_RELAY: dict[str, dict] = {}
+
+
+async def _resume_sa_session(page_obj: Page, timeout_s: float = 30) -> bool:
+    """Open stgsa on a relayed state; True once ``current-user`` answers 200, False on /login."""
+    ok: list[bool] = []
+    page_obj.on(
+        "response",
+        lambda r: ok.append(True) if "current-user" in r.url and r.status == 200 else None,
+    )
+    with contextlib.suppress(PlaywrightTimeoutError):
+        await page_obj.goto("/", wait_until="domcontentloaded", timeout=int(timeout_s * 1000))
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        if ok:
+            return True
+        if "/login" in page_obj.url:
+            return False
+        await asyncio.sleep(0.5)
+    return False
+
+
+@contextlib.asynccontextmanager
+async def _sa_ui_session(
     request: pytest.FixtureRequest,
     settings: Settings,
     result_dir: Path,
+    email: str | None,
+    password: str | None,
+    *,
+    trace_suffix: str = "",
 ) -> AsyncGenerator[Page]:
-    """Pre-authenticated stgsa page — a FRESH UI login per test.
+    """A stgsa browser session signed in as *email* (see ``authenticated_page``).
 
-    Why re-login (not one shared ``auth_state`` snapshot injected into every
-    context): the stgsa SA auth uses a rotating, single-use refresh cookie. The
-    first page load refreshes the token and the server invalidates the old refresh
-    cookie, so a 2nd+ context that replays the SAME captured storage_state 401s on
-    ``current-user`` / ``refresh-cookie-token`` and the SA micro-frontend never
-    renders (the "1st SA test passes, the rest time out at 90s" flaky).
-
-    Tests run sequentially, so a fresh login per test keeps exactly ONE active
-    session at a time — no cross-context cookie rotation. Everything (context,
-    login, the test) runs on the SAME function-scoped event loop, so there is no
-    cross-loop hazard (a shared live BrowserContext would deadlock across loops).
+    Resumes the session the previous test of the same account left behind; logs in through
+    the UI only when there is none or it no longer holds.
     """
-    trace_name = request.node.name.replace("/", "_").replace("\\", "_")
+    trace_name = request.node.name.replace("/", "_").replace("\\", "_") + trace_suffix
+    relay_key = (email or "").lower()
     async with async_playwright() as playwright:
-        browser, context = await _create_browser_context(playwright, settings, result_dir)
+        relayed = _SA_SESSION_RELAY.pop(relay_key, None)
+        browser, context = await _create_browser_context(
+            playwright, settings, result_dir, storage_state=relayed
+        )
         page_obj = await context.new_page()
-        request.node._playwright_page = page_obj
+        if not trace_suffix:
+            request.node._playwright_page = page_obj
+        resumed = bool(relayed) and await _resume_sa_session(page_obj)
+        if relayed:
+            logger.info("SA UI session relay for {}: {}", email, "resumed" if resumed else "stale")
         try:
-            email, password = require_credentials(settings.test_email, settings.test_password)
-            await login_ui(page_obj, str(settings.base_url), email, password)
+            email, password = require_credentials(email, password)
+            if not resumed:
+                await login_ui(page_obj, str(settings.base_url), email, password)
         except Exception as exc:  # noqa: BLE001 — precondition failure → BLOCKED, not a defect
             logger.error("SA UI login FAILED — blocking this test: {}", exc)
+            behind_iap = is_iap_redirect(page_obj.url)
             await context.tracing.stop(path=str(result_dir / "traces" / f"{trace_name}.zip"))
             await context.close()
             await browser.close()
+            if behind_iap:
+                pytest.skip(
+                    "BLOCKED: stgsa redirects to Google sign-in (IAP) — no valid IAP session; "
+                    f"run `{IAP_RUN_HINT}` and sign in once"
+                )
             pytest.skip(f"BLOCKED: SA UI login failed — {blocked_reason(exc)}")
         try:
             yield page_obj
         finally:
+            with contextlib.suppress(Exception):  # best-effort: no state → next test logs in
+                _SA_SESSION_RELAY[relay_key] = await context.storage_state()
             await _save_page_artifacts(page_obj, request, result_dir)
             await context.tracing.stop(path=str(result_dir / "traces" / f"{trace_name}.zip"))
             video = page_obj.video
@@ -433,6 +494,103 @@ async def authenticated_page(
             await context.close()
             await _rename_video(video, request, result_dir)
             await browser.close()
+
+
+@pytest_asyncio.fixture
+async def authenticated_page(
+    request: pytest.FixtureRequest,
+    settings: Settings,
+    result_dir: Path,
+) -> AsyncGenerator[Page]:
+    """Pre-authenticated stgsa page — the previous test's session relayed, else a UI login.
+
+    Why not one shared ``auth_state`` snapshot injected into every context: the stgsa
+    SA auth uses a rotating, single-use refresh cookie. The first page load refreshes
+    the token and the server invalidates the old refresh cookie, so a 2nd+ context that
+    replays the SAME captured storage_state 401s on ``current-user`` /
+    ``refresh-cookie-token`` and the SA micro-frontend never renders (the "1st SA test
+    passes, the rest time out at 90s" flaky).
+
+    Why not a fresh login per test either (the rule until 2026-11-04): stgsa caps
+    sign-ins, and a run of SA UI TCs hit "Too many sign-in attempts". So each test hands
+    its END state (newest cookie) to the next one (``_SA_SESSION_RELAY``); tests run
+    sequentially, so exactly ONE session is live at a time. Everything (context, login,
+    the test) still runs on the SAME function-scoped event loop — only plain data
+    crosses tests, never a live BrowserContext (that would deadlock across loops).
+    """
+    async with _sa_ui_session(
+        request, settings, result_dir, settings.test_email, settings.test_password
+    ) as page_obj:
+        yield page_obj
+
+
+@pytest_asyncio.fixture
+async def approver_page(
+    request: pytest.FixtureRequest,
+    settings: Settings,
+    result_dir: Path,
+) -> AsyncGenerator[Page]:
+    """A stgsa page signed in as the QA approver (ADMIN2) — its own browser and session.
+
+    For approval-chain UIs: a Pending partner's "Approve Partner / Reject Partner" menu is
+    shown ONLY to its assigned approver, never to the admin that created it. BLOCKED when
+    ADMIN2 is not configured.
+    """
+    if not (settings.admin2_email and settings.admin2_password):
+        pytest.skip("BLOCKED: ADMIN2_EMAIL / ADMIN2_PASSWORD (QA approver) are not configured")
+    async with _sa_ui_session(
+        request,
+        settings,
+        result_dir,
+        settings.admin2_email,
+        settings.admin2_password,
+        trace_suffix="_approver",
+    ) as page_obj:
+        yield page_obj
+
+
+@pytest.fixture
+def make_approver_page(approver_page: Page, settings: Settings):
+    """``make_page`` for the QA approver's stgsa session (see ``approver_page``)."""
+
+    def _make(page_cls):
+        return page_cls(approver_page, str(settings.base_url))
+
+    return _make
+
+
+@pytest_asyncio.fixture
+async def second_approver_page(
+    request: pytest.FixtureRequest,
+    settings: Settings,
+    result_dir: Path,
+) -> AsyncGenerator[Page]:
+    """A stgsa page signed in as the SECOND QA approver (ADMIN3) — its own browser and session.
+
+    For chains of two non-creating approvers (ADMIN2 + ADMIN3): one approves, the other is
+    still pending. BLOCKED when ADMIN3 is not configured.
+    """
+    if not (settings.admin3_email and settings.admin3_password):
+        pytest.skip("BLOCKED: ADMIN3_EMAIL / ADMIN3_PASSWORD (second QA approver) not configured")
+    async with _sa_ui_session(
+        request,
+        settings,
+        result_dir,
+        settings.admin3_email,
+        settings.admin3_password,
+        trace_suffix="_approver2",
+    ) as page_obj:
+        yield page_obj
+
+
+@pytest.fixture
+def make_second_approver_page(second_approver_page: Page, settings: Settings):
+    """``make_page`` for the second QA approver's stgsa session (see ``second_approver_page``)."""
+
+    def _make(page_cls):
+        return page_cls(second_approver_page, str(settings.base_url))
+
+    return _make
 
 
 @pytest.fixture
@@ -480,12 +638,61 @@ async def partner_authenticated_page(
     viewport AND the recorded video match — no need to resize at runtime (which would
     leave the video canvas at the desktop size with a grey dead margin).
     """
+    email, password = require_credentials(
+        settings.partner_channel_email, settings.partner_channel_password
+    )
+    async with _partner_ui_session(
+        request, settings, result_dir, email, password, settings.partner_channel_totp_secret
+    ) as page_obj:
+        yield page_obj
+
+
+@pytest_asyncio.fixture
+async def referral_partner_page(
+    request: pytest.FixtureRequest,
+    settings: Settings,
+    result_dir: Path,
+) -> AsyncGenerator[Page]:
+    """Pre-authenticated portal page as the fixed REFERRAL partner (PARTNER_REFERRAL_*).
+
+    Same session rules as ``partner_authenticated_page``; BLOCKED when the account is not
+    configured. Used by the per-partner-type deal-lifecycle E2E.
+    """
+    if not (settings.partner_referral_email and settings.partner_referral_password):
+        pytest.skip("BLOCKED: PARTNER_REFERRAL_EMAIL / PARTNER_REFERRAL_PASSWORD not set in .env")
+    async with _partner_ui_session(
+        request,
+        settings,
+        result_dir,
+        settings.partner_referral_email,
+        settings.partner_referral_password,
+        settings.partner_referral_totp_secret,
+        trace_suffix="_referral",
+    ) as page_obj:
+        yield page_obj
+
+
+@contextlib.asynccontextmanager
+async def _partner_ui_session(
+    request: pytest.FixtureRequest,
+    settings: Settings,
+    result_dir: Path,
+    email: str | None,
+    password: str | None,
+    totp_secret: str | None,
+    *,
+    trace_suffix: str = "",
+    login: bool = True,
+) -> AsyncGenerator[Page]:
+    """One fresh partner-portal browser session for *email* (see partner_authenticated_page).
+
+    ``login=False`` yields the page still signed out — for a test whose subject IS the login.
+    """
     partner_url = settings.partner_base_url
     if partner_url is None:
         pytest.skip("BLOCKED: PARTNER_BASE_URL not configured — cannot run partner UI tests")
     partner_url = str(partner_url)
-    email, password = require_credentials(settings.partner_email, settings.partner_password)
-    trace_name = request.node.name.replace("/", "_").replace("\\", "_")
+    trace_name = request.node.name.replace("/", "_").replace("\\", "_") + trace_suffix
     viewport = {"width": 375, "height": 812} if request.node.get_closest_marker("mobile") else None
     async with async_playwright() as playwright:
         browser, context = await _create_browser_context(
@@ -499,14 +706,15 @@ async def partner_authenticated_page(
         request.node._playwright_page = page_obj
         try:
             try:
-                await login_ui(
-                    page_obj,
-                    partner_url,
-                    email,
-                    password,
-                    login_page_cls=PartnerLoginPage,
-                    totp_secret=settings.partner_totp_secret,
-                )
+                if login:
+                    await login_ui(
+                        page_obj,
+                        partner_url,
+                        email,
+                        password,
+                        login_page_cls=PartnerLoginPage,
+                        totp_secret=totp_secret,
+                    )
             except Exception as exc:  # noqa: BLE001 — precondition, not the feature under test
                 logger.error("Login UI (partner) FAILED — blocking this test: {}", exc)
                 pytest.skip(f"BLOCKED: partner UI login failed — {blocked_reason(exc)}")
@@ -522,11 +730,41 @@ async def partner_authenticated_page(
 
 
 @pytest.fixture
+def open_partner_session(request: pytest.FixtureRequest, settings: Settings, result_dir: Path):
+    """Factory: a fresh, SIGNED-OUT partner-portal browser session (async context manager).
+
+    For tests whose subject is the portal login itself (a user created mid-test, a first
+    login, a 2FA enrolment) — the test drives the login, so a failure there is a FAIL, not
+    a BLOCKED precondition::
+
+        async with open_partner_session("_first_login") as portal_page:
+            await login_ui(portal_page, ...)
+    """
+
+    def _open(trace_suffix: str = "_portal"):
+        return _partner_ui_session(
+            request, settings, result_dir, None, None, None, trace_suffix=trace_suffix, login=False
+        )
+
+    return _open
+
+
+@pytest.fixture
 def make_partner_page(partner_authenticated_page: Page, settings: Settings):
     """Factory for partner-portal page objects (bound to the partner base URL)."""
 
     def _make(page_cls):
         return page_cls(partner_authenticated_page, str(settings.partner_base_url))
+
+    return _make
+
+
+@pytest.fixture
+def make_referral_partner_page(referral_partner_page: Page, settings: Settings):
+    """Factory for page objects bound to the fixed REFERRAL partner's session."""
+
+    def _make(page_cls):
+        return page_cls(referral_partner_page, str(settings.partner_base_url))
 
     return _make
 
@@ -666,11 +904,116 @@ async def approver_api_token(approver_login: ApproverLogin) -> AsyncGenerator[st
     yield approver_login.token
 
 
+@pytest.fixture(scope="session")
+def referral_token_cache() -> dict[str, Any]:
+    """One API login per fixed account per run, shared by ``referral_portal`` / ``channel_portal``."""
+    return {}
+
+
+@contextlib.asynccontextmanager
+async def _fixed_portal_session(
+    settings: Settings,
+    cache: dict[str, Any],
+    label: str,
+    email: str | None,
+    password: str | None,
+    totp_secret: str | None,
+) -> AsyncGenerator[tuple[Any, str, str]]:
+    """``(portal_client, partner_id, user_id)`` for a FIXED portal account (see referral_portal).
+
+    The token is cached per account for the run. Every use re-checks it with ``/auth/me`` and
+    logs in again on 401: the portal keeps ONE session per user (measured 2026-11-02 — a
+    second login revokes the first), so any other login of the account ends the cached one.
+    """
+    if not (email and password):
+        pytest.skip(f"BLOCKED: the {label} account is not configured in .env")
+    pbase = str(settings.partner_base_url).rstrip("/")
+
+    async def login() -> None:
+        cache[label] = await login_api(
+            str(settings.api_base_url).rstrip("/"),
+            pbase,
+            email,
+            password,
+            auth_cls=PartnerAuthClient,
+            totp_secret=totp_secret,
+        )
+
+    client = None
+    try:
+        if not cache.get(label):
+            await login()
+        client = portal_client(settings, cache[label], app_origin=pbase)
+        me = await client.me(expected_status=None)
+        if me.status_code == 401:
+            await client.close()
+            await login()
+            client = portal_client(settings, cache[label], app_origin=pbase)
+            me = await client.me()
+        data = me.json().get("data") or me.json()
+        partner_id, user_id = data.get("partnerId"), data.get("userId")
+        if not (partner_id and user_id):
+            raise RuntimeError(f"/auth/me returned no partnerId / userId: {sorted(data)}")
+        logger.info("SETUP: {} partner portal session (partner {})", label, partner_id)
+    except Exception as exc:  # noqa: BLE001 — precondition failure → BLOCKED, not a defect
+        if client:
+            await client.close()
+        pytest.skip(f"BLOCKED: could not sign in the {label} partner — {blocked_reason(exc)}")
+    try:
+        yield client, partner_id, user_id
+    finally:
+        await client.close()
+
+
+@pytest_asyncio.fixture
+async def referral_portal(
+    settings: Settings, referral_token_cache: dict[str, Any]
+) -> AsyncGenerator[tuple[Any, str, str]]:
+    """``(portal_client, partner_id, user_id)`` signed in as the fixed REFERRAL partner.
+
+    Replaces ``mint_partner_session``: since 2026-11-02 a freshly invited user can only sign
+    in after activating from the emailed link (manual), so a throwaway session can no longer
+    be minted. The account is SHARED with the referral E2E: a test may add data to it (deals
+    accumulate — accepted 2026-11-02) and must remove whatever it can (bank accounts,
+    certifications, territories), but must never change its password, 2FA or session
+    (no logout). BLOCKED when the account is not configured or cannot sign in.
+    """
+    async with _fixed_portal_session(
+        settings,
+        referral_token_cache,
+        "Referral",
+        settings.partner_referral_email,
+        settings.partner_referral_password,
+        settings.partner_referral_totp_secret,
+    ) as session:
+        yield session
+
+
+@pytest_asyncio.fixture
+async def channel_portal(
+    settings: Settings, referral_token_cache: dict[str, Any]
+) -> AsyncGenerator[tuple[Any, str, str]]:
+    """Same as ``referral_portal`` for the fixed CHANNEL partner (PARTNER_CHANNEL_*).
+
+    For tests that need a SECOND partner (e.g. cross-partner isolation). Its API login ends
+    any open browser session of the account — never use it inside a UI test.
+    """
+    async with _fixed_portal_session(
+        settings,
+        referral_token_cache,
+        "Channel",
+        settings.partner_channel_email,
+        settings.partner_channel_password,
+        settings.partner_channel_totp_secret,
+    ) as session:
+        yield session
+
+
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def partner_profile(settings: Settings) -> AsyncGenerator[dict[str, Any]]:
     """The partner record of the account the portal UI tests log in with — read ONCE.
 
-    Gives ``code`` / ``type`` / ``tier`` / ``status``, so a test asks the partner rules
+    Gives ``code`` / ``type`` / ``tier`` / ``status`` / ``id``, so a test asks the partner rules
     (``utils.partner_rules``) what THIS partner should see instead of hard-coding it.
 
     Session-scoped on purpose: it is created before any function-scoped page fixture, so
@@ -680,14 +1023,16 @@ async def partner_profile(settings: Settings) -> AsyncGenerator[dict[str, Any]]:
     """
     pbase = str(settings.partner_base_url).rstrip("/")
     try:
-        email, password = require_credentials(settings.partner_email, settings.partner_password)
+        email, password = require_credentials(
+            settings.partner_channel_email, settings.partner_channel_password
+        )
         token = await login_api(
             str(settings.api_base_url).rstrip("/"),
             pbase,
             email,
             password,
             auth_cls=PartnerAuthClient,
-            totp_secret=settings.partner_totp_secret,
+            totp_secret=settings.partner_channel_totp_secret,
         )
         client = portal_client(settings, token, app_origin=pbase)
         try:
@@ -698,6 +1043,8 @@ async def partner_profile(settings: Settings) -> AsyncGenerator[dict[str, Any]]:
         pytest.skip(f"BLOCKED: could not read the UI partner's profile — {blocked_reason(exc)}")
     partner = (body.get("data") or {}).get("partner") or {}
     profile = {k: partner.get(k) for k in ("code", "type", "tier", "status")}
+    # The record id — lets an SA-side setup add throwaway members to THIS partner.
+    profile["id"] = partner.get("_id")
     logger.info("UI partner profile: {}", profile)
     yield profile
 
@@ -741,6 +1088,65 @@ async def approver_user_id(
         logger.info("QA approver user id resolved: {}", user_id)
     else:
         logger.warning("QA approver user id is unknown — approval chains cannot be assigned")
+    yield user_id
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def second_approver_user_id(settings: Settings) -> AsyncGenerator[str]:
+    """The user id of the SECOND QA approver (ADMIN3) — "" when it is not configured or
+    cannot sign in; tests that need two approvers report BLOCKED on "".
+
+    One API login per run (session scope): staging answers 429 "Too many sign-in attempts"
+    when an account signs in repeatedly within a few minutes.
+    """
+    if not (settings.admin3_email and settings.admin3_password):
+        yield ""
+        return
+    user_id = ""
+    client = None
+    try:
+        token = await login_api(
+            str(settings.api_base_url),
+            str(settings.base_url),
+            settings.admin3_email,
+            settings.admin3_password,
+        )
+        client = AuthClient(
+            str(settings.api_base_url),
+            token=token,
+            max_response_time_ms=settings.default_response_time_ms * 5,
+            app_origin=str(settings.base_url),
+        )
+        user_id = str((await client.me()).id)
+    except Exception as exc:  # noqa: BLE001 — absence is reported BLOCKED by the caller
+        logger.warning("Could not resolve the second QA approver (ADMIN3): {}", exc)
+    finally:
+        if client:
+            await client.close()
+    yield user_id
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def sa_user_id(settings: Settings, api_token: str) -> AsyncGenerator[str]:
+    """The id of the SA user the SA UI tests log in as (TEST_EMAIL) — never hard-coded.
+
+    An SA drawer offers Approve / Mark as Won / Resolve conflict only to the user assigned to
+    that role on that record, so a UI test that drives one of them first assigns the role to
+    THIS user through the API. Empty string when it cannot be read; callers report BLOCKED.
+    """
+    client = AuthClient(
+        str(settings.api_base_url),
+        token=api_token,
+        max_response_time_ms=settings.default_response_time_ms * 5,
+        app_origin=str(settings.base_url),
+    )
+    user_id = ""
+    try:
+        user_id = str((await client.me()).id)
+    except Exception as exc:  # noqa: BLE001 — absence is handled by the caller
+        logger.warning("Could not resolve the SA UI user's id: {}", exc)
+    finally:
+        await client.close()
     yield user_id
 
 
@@ -1062,3 +1468,233 @@ def seeded_partner(
         )
 
     return _seed
+
+
+async def _all_pages(list_call, *, limit: int = 100, max_pages: int = 50) -> list[dict]:
+    """Every row of a ``{data, total}`` SA list endpoint that takes ``params=`` (page, limit)."""
+    rows: list[dict] = []
+    for page in range(1, max_pages + 1):
+        body = (await list_call(params={"page": page, "limit": limit})).json()
+        batch = body.get("data") or []
+        rows += batch
+        if not batch or len(batch) < limit or len(rows) >= (body.get("total") or 0):
+            break
+    return rows
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="session")
+async def attributed_client(settings, api_token, approver_api_token, approver_user_id):
+    """ONE attributed "My Clients" row, shared by every card test in this module.
+
+    Yields ``{partner_id, client_tenant_id, attribution_id}`` — plain data, never a live
+    client: the tests run on per-function event loops, so an httpx client built here
+    (session loop) could not be awaited from them.
+
+    Why shared rather than per-test (the usual self-contained rule): the only way to mint a
+    row is ``assign-tenant``, which attaches a REAL staging tenant. Sharing makes that one
+    attach per run instead of one per test, and one attach is one chance to strand it.
+
+    The row is attached to the FIXED Referral partner (config ``test_members.referral``), so
+    ``client_portal`` can read it as that partner's own admin. A throwaway partner would need
+    a fresh user, and since 2026-10-29 an invitee signs in only after the e-mailed activation
+    (and staging caps invites at 50 per caller per 24 h). Teardown terminates the attribution;
+    the partner is never deleted — it stays ACTIVE, so the terminate always succeeds.
+    """
+    if not approver_user_id or not approver_api_token:
+        pytest.skip(
+            "BLOCKED: the QA approver account is unavailable, so the attribution cannot be "
+            "terminated on teardown and no client can be attached"
+        )
+    partner_id = partner_id_of("referral")
+    if not partner_id:
+        pytest.skip("BLOCKED: no referral partner_id under test_members in config.yaml")
+
+    api = str(settings.api_base_url)
+    origin = str(settings.base_url)
+    slow = settings.default_response_time_ms * 5
+    sa = SaPartnersClient(api, token=api_token, max_response_time_ms=slow, app_origin=origin)
+    approver = SaPartnersClient(
+        api, token=approver_api_token, max_response_time_ms=slow, app_origin=origin
+    )
+    deals = SaDealsClient(api, token=api_token, max_response_time_ms=slow, app_origin=origin)
+    tenants_client = SaTenantsClient(
+        api, token=api_token, max_response_time_ms=slow, app_origin=origin
+    )
+    sa.approver_client, sa.approver_user_id = approver, approver_user_id
+
+    attribution_id = None
+    try:
+        plan_id = await deals.pick_billing_plan_id()
+
+        # A tenant nobody has claimed yet — discovered, never hard-coded, so repeat runs do
+        # not fight over the same row.
+        # Every page of both lists: a tenant attributed on page 2 is NOT free (93
+        # attributions on 2026-11-26, close to one page), and a free tenant may sit past
+        # the first page of tenants.
+        tenants = await _all_pages(tenants_client.list_tenants)
+        taken = {str(a.get("clientTenantId")) for a in await _all_pages(sa.list_attributions)}
+        tenant = next(
+            (t for t in tenants if str(t.get("id")) not in taken and t.get("status") == "ACTIVE"),
+            None,
+        )
+        if tenant is None:
+            pytest.skip(
+                "BLOCKED: every ACTIVE tenant on staging is already attributed, so no client "
+                "can be attached without disturbing an existing attribution"
+            )
+
+        client_tenant_id = str(tenant["id"])
+        await deals.assign_tenant(
+            {
+                "partnerId": partner_id,
+                "tenantId": client_tenant_id,
+                "dealType": "referral",
+                "actualAcvCents": 120_000,
+                "prospectName": "QA-AUTO My Clients",
+                "prospectCountry": "VN",
+                "planId": plan_id,
+            }
+        )
+        rows = (
+            await sa.list_attributions(params={"partnerId": partner_id, "limit": 100})
+        ).json().get("data") or []
+        # The shared partner holds other attributions (the E2E's): take THIS tenant's.
+        mine = next((r for r in rows if str(r.get("clientTenantId")) == client_tenant_id), None)
+        assert mine, f"assign-tenant returned 201 but wrote no attribution for {client_tenant_id}"
+        attribution_id = mine["_id"]
+
+        logger.info(
+            "SETUP: partner={} tenant={} attribution={}",
+            partner_id,
+            client_tenant_id,
+            attribution_id,
+        )
+        yield {
+            "partner_id": partner_id,
+            "client_tenant_id": client_tenant_id,
+            "attribution_id": attribution_id,
+        }
+    finally:
+        if attribution_id:
+            resp = await sa.terminate_attribution(
+                attribution_id,
+                reason="QA automation teardown — releasing the shared My Clients tenant",
+                approved_by=approver_user_id,
+                expected_status=None,
+            )
+            logger.info("TEARDOWN: terminate attribution → {}", resp.status_code)
+        for c in (sa, approver, deals, tenants_client):
+            await c.close()
+
+
+# An existing deal is chosen only when it has been WON for at least this long, so a deal that
+# another TC of the same run has just won (and may still be working on) is never picked.
+_ACCRUAL_DEAL_MIN_AGE = timedelta(hours=24)
+# goLiveAt + 12 months must still lie this far ahead: step 3 pays "today" inside the window.
+_ACCRUAL_WINDOW_MARGIN = timedelta(days=30)
+
+
+def _iso(value: Any) -> datetime | None:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
+
+
+@pytest_asyncio.fixture
+async def won_referral_deal(settings, sa_deals_client, sa_commissions_client):
+    """An EXISTING won Referral deal of the fixed Referral partner, ready for a payment.
+
+    Yields ``{partner_id, deal_id, tenant_id, go_live_at, rate}``. Nothing is created and
+    nothing is torn down: the commissions a run accrues stay on that partner's deal.
+
+    Until 2026-11-05 this minted its own partner → deal → win → tenant, but a fresh win now
+    takes ~20-28 min to reach provisioningState='resolved' (BUG-API-060), so the TCs were
+    always BLOCKED. A deal qualifies when (BE: ``findAttributedDeal`` + ``isAccruableDeal``):
+
+    * it belongs to ``test_members.referral.partner_id``, is ``won`` and ``referral``;
+    * it went through the win flow — ``provisioningState='resolved'`` with ``wonTenantId`` and
+      ``goLiveAt`` (assign-tenant deals of other TCs carry no provisioningState);
+    * its rate is stamped (``commissionRate``), so step 2 has an exact expectation;
+    * it was won >= 24 h ago — never a deal another TC of this run has just won;
+    * ``goLiveAt`` + 12 months is still >= 30 days away (inside the accrual window);
+    * its tenant has NO other WON deal — BE accrues nothing then (accrual_multiple_won_deals);
+    * it holds no legacy one-shot commission (a row without ``invoiceId``) — BE skips those.
+
+    The newest qualifying deal is used; none → BLOCKED in setup.
+    """
+    if not settings.sa_internal_api_key:
+        pytest.skip(
+            "BLOCKED: SA_INTERNAL_API_KEY is not set — the test payment event "
+            "(POST /v1/sa/admin/test-payment-event) only accepts the internal x-api-key"
+        )
+    partner_id = partner_id_of("referral")
+    if not partner_id:
+        pytest.skip("BLOCKED: test_members.referral.partner_id is not set in config.yaml")
+
+    won: list[dict] = []
+    for page in range(1, 51):
+        rows = (
+            await sa_deals_client.list_deals(params={"status": "won", "page": page, "limit": 100})
+        ).json().get("data") or []
+        won += rows
+        if len(rows) < 100:
+            break
+    won_per_tenant: dict[str, int] = {}
+    for d in won:
+        if d.get("wonTenantId"):
+            t = str(d["wonTenantId"])
+            won_per_tenant[t] = won_per_tenant.get(t, 0) + 1
+
+    now = datetime.now(UTC)
+    candidates = [
+        d
+        for d in won
+        if str(d.get("partnerId")) == partner_id
+        and d.get("dealType") == "referral"
+        and d.get("provisioningState") == "resolved"
+        and d.get("wonTenantId")
+        and d.get("commissionRate") is not None
+        and (_iso(d.get("closedAt")) or now) <= now - _ACCRUAL_DEAL_MIN_AGE
+        and (go_live := _iso(d.get("goLiveAt")))
+        and go_live + timedelta(days=365) >= now + _ACCRUAL_WINDOW_MARGIN
+        and won_per_tenant.get(str(d["wonTenantId"])) == 1
+    ]
+    candidates.sort(key=lambda d: str(d.get("closedAt")), reverse=True)
+    for deal in candidates:
+        rows = (await sa_commissions_client.list_commissions(deal_id=deal["_id"], limit=50)).data
+        if any(not r.get("invoiceId") for r in rows):
+            continue  # legacy one-shot row → BE never accrues on this deal
+        logger.info(
+            "SETUP: existing referral deal {} (tenant {}, won {}, goLiveAt {}, rate {}) "
+            "— {} candidate(s) of {} WON deals",
+            deal["_id"],
+            deal["wonTenantId"],
+            deal.get("closedAt"),
+            deal.get("goLiveAt"),
+            deal.get("commissionRate"),
+            len(candidates),
+            len(won),
+        )
+        yield {
+            "partner_id": partner_id,
+            "deal_id": deal["_id"],
+            "tenant_id": str(deal["wonTenantId"]),
+            "go_live_at": deal["goLiveAt"],
+            "rate": deal["commissionRate"],
+        }
+        return
+    pytest.skip(
+        f"BLOCKED: the Referral partner {partner_id} has no WON referral deal fit for a "
+        f"payment (resolved, rate stamped, won >= 24 h ago, inside the 12-month window, sole "
+        f"WON deal of its tenant) — {len(candidates)} candidate(s) of {len(won)} WON deals"
+    )
+
+
+@pytest_asyncio.fixture
+async def client_portal(attributed_client, referral_portal):
+    """A partner-portal session for the partner that owns the shared client (its admin)."""
+    portal, partner_id, _user_id = referral_portal
+    if partner_id != attributed_client["partner_id"]:
+        pytest.skip(
+            f"BLOCKED: the Referral login belongs to partner {partner_id}, not to "
+            f"test_members.referral.partner_id {attributed_client['partner_id']} — fix config.yaml"
+        )
+    yield portal

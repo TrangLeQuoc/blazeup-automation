@@ -65,6 +65,20 @@ modules:
       # SA-side partner-management screens (stgsa SA Dashboard "Partners" area):
       # directory, application FSM, deal-approval/conflict queues, rate table, etc.
       SA_PARTNER_MODULE: 5
+      # End-to-end journeys (tests/blazeup/e2e/partner/), one feature PER PARTNER TYPE
+      # (user decision 2026-11-06): each type's journeys sit together, numbered in journey
+      # order. Marked `e2e` — run only on request (each deal journey provisions a real tenant).
+      #   E2E_REFERRAL: _001 SA onboarding → the admin's 2FA login; _002 a deal from the
+      #                 portal wizard → won → provisioned → commission paid.
+      E2E_REFERRAL: 7
+      MY_CLIENTS: 8    # My Clients (/clients): post-close client list, filter, search, detail
+      SECURITY_COMPLIANCE: 9  # privacy / security checks on portal surfaces (e.g. wizard data minimization)
+      RESOURCES: 10    # Resources (/resources): the partner's commission rates + assigned territories
+      #   E2E_RESELLER: _001 a deal from the portal wizard → won (the Reseller flow is being
+      #                 reworked by dev; the journey is kept as it was until then).
+      # Replaces E2E_DEAL_LIFECYCLE + E2E_PARTNER_ONBOARDING (both were section 7, numbered
+      # 001-003 across the two names).
+      E2E_RESELLER: 11
     api:
       # API grouped by backend FEATURE/resource (not by page):
       PARTNER_ACCOUNT_MANAGEMENT: 1
@@ -100,6 +114,14 @@ modules:
       # never an alternative on the table. A row is written only once a won deal's tenant is
       # provisioned, so automation can read and filter this ledger but cannot create a row.
       TENANT_PROVISIONING_ATTRIBUTION: 16
+      # API twins of ui.E2E_REFERRAL / ui.E2E_RESELLER — the same journeys through the API,
+      # same sequence numbers (see the ui: comment).
+      E2E_REFERRAL: 17
+      # Requirement §13 (plan / catalog): the sa-plans-api billing-plan catalog rules a
+      # partner deal depends on — e.g. 13.4 "one published plan per standard edition and
+      # country" (PRD_CHANGES D7).
+      PLAN_CATALOG: 18
+      E2E_RESELLER: 19
   MARKETPLACE:
     number: 7
   # SA-Dashboard "Audit Log" nav PAGE — distinct from PARTNER.api.AUDIT_LOG (=6),
@@ -122,6 +144,62 @@ modules:
     number: 15
   GOVERNANCE:
     number: 16
+
+# --- End-to-end journey data (read by utils/e2e_data.py) ---------------------
+# The deal-lifecycle E2E (tests/blazeup/e2e/partner/) runs on the SHARED partner account
+# (PARTNER_CHANNEL_EMAIL in .env) and deletes nothing, so its deals/tenants stay on staging to be
+# checked on the UI. Every run appends a token to the company / domain, so runs never
+# collide. This file is committed: no personal email or phone here. The tenant admin
+# (name, email, phone, country) comes from PROVISION_ADMIN_* in .env — the same person the
+# provisioning TCs already use — with the email plus-addressed per run.
+e2e:
+  deal:
+    company: Phat Dat Computer      # prospect company name; " <token>" appended
+    domain: phatdat                 # tenant subdomain label; "-<token>" appended
+    contact_name: QA-AUTO E2E Contact
+    country: VN                     # ISO alpha-2 (API)
+    country_name: Viet Nam          # as the wizard's Country list spells it (UI)
+    seats: 10                       # wizard "granted seats" / numberOfEmployee
+    # ACV in WHOLE units of the plan's currency (not cents, not always USD — the plan sets
+    # the currency): docs/blazeup/PRD_CHANGES_vi.md D2. Key names kept for compatibility.
+    estimated_acv_usd: 1200         # API registration estimatedAcvCents
+    actual_acv_usd: 1200            # mark-won "Actual ACV" (UI form + API actualAcvCents)
+    website: https://www.example.com
+    industry: Information Technology  # SA industry catalog label (resolved to its id)
+
+# --- Fixed partner test members (read by utils/test_members.py) --------------
+# Portal users activated ONCE by hand (the activation link only goes out by e-mail), then
+# reused by every run instead of inviting a fresh user: staging caps invites at 50 per caller
+# per 24 h, and a fresh invitee cannot sign in without that e-mailed link. A test brings a
+# member back to a known state through the SA API (enable → unlock → reset password, which
+# returns a temp password), so NO password is stored anywhere.
+# Only the plus-tag is committed: the mailbox is <local>+<tag>@<domain> of
+# PROVISION_ADMIN_EMAIL in .env, so no personal address lands in git.
+# Never point a test at the partner's own admin login (PARTNER_*_EMAIL) — those are shared.
+# `run_on` picks the partner whose members the tests use (one TC = one result in the report).
+# Default referral: the channel admin is also the UI tests' login, and a channel run of the
+# team TCs (which sign in as that admin over the API) would end the UI's browser session.
+test_members:
+  run_on: referral
+  channel:                                # QA-AUTO Duncan PLC (type channel)
+    partner_id: 6a44cdb6ce54e808583d0006
+    members:                               # invited 2026-11-02 by the partner admin
+      - {tag: qa-member-1, role: viewer}
+      - {tag: qa-member-2, role: finance}
+      - {tag: qa-member-3, role: sales}
+  referral:
+    partner_id: 6adecfba45ad682428b6df2a
+    members:                               # invited 2026-11-02 by the partner admin
+      - {tag: qa-member-4, role: viewer}
+      - {tag: qa-member-5, role: finance}
+      - {tag: qa-member-6, role: sales}
+  # A partner kept ONLY to be suspended (PARTNER_API_AUTH_ACCESS_CONTROL_014): each run
+  # suspends it and reactivates it in teardown. Never use it for anything else, and never
+  # suspend the shared partners above. QA-AUTO Suspend Target, PAR-062205, created 2026-11-27.
+  suspend_target:
+    partner_id: 6b097476547ad32ea14df04b
+    members:                               # invited 2026-11-27 by SA, activated by hand
+      - {tag: qa-suspend-1, role: viewer}
 
 # Excel result reporting — read by utils/excel_reporter.py when --excel-report is on.
 # The test-plan file path is hard-coded in the runner to

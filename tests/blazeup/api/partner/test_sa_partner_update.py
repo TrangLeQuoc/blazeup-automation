@@ -54,35 +54,26 @@ async def test_partner_api_partner_account_management_023(sa_partners_client, se
     }
     logger.info("SETUP: PATCH payload → {} field(s): {}", len(update), sorted(update))
 
-    async with async_step("[2/5] PATCH the partner → 200 with the updated record"):
+    async with async_step("[2/5] PATCH the partner → 200 with the updated record") as s:
         patched = _data(await sa_partners_client.update_partner(partner_id, update))
-        assert str(patched.get("_id")) == str(partner_id), "PATCH answered about another partner"
-        logger.info("CHECK PATCH accepted → OK")
+        s.check("_id", str(partner_id), str(patched.get("_id")))
 
-    async with async_step("[3/5] Read the partner back → every field persisted"):
+    async with async_step("[3/5] Read the partner back → every field persisted") as s:
         stored = _data(await sa_partners_client.raw_get_partner(partner_id, expected_status=200))
-        for field, sent in update.items():
-            assert stored.get(field) == sent, (
-                f"{field} did not persist: sent {sent!r}, stored {stored.get(field)!r} "
-                "— the write reported success it did not deliver"
-            )
-        assert stored.get("type") in _TYPES, f"type outside the enum: {stored.get('type')!r}"
-        logger.info("CHECK all {} field(s) persisted after a follow-up GET → OK", len(update))
+        s.check_echo(
+            update, stored, tuple(update), label=f"{len(update)} fields on GET after PATCH"
+        )
+        s.check("type", f"one of {_TYPES}", stored.get("type"), ok=stored.get("type") in _TYPES)
 
-    async with async_step("[4/5] Verify the record is well-formed and leaks nothing"):
-        for field in ("_id", "code", "email", "status", "tier"):
-            assert field in stored, f"partner record is missing `{field}`: {sorted(stored)}"
-        leaked = sorted(k for k in stored if any(s.lower() in k.lower() for s in _SENSITIVE))
-        assert not leaked, f"credential material exposed on the partner record: {leaked}"
-        logger.info("CHECK required fields present, no credential field → OK")
+    async with async_step("[4/5] Verify the record is well-formed and leaks nothing") as s:
+        missing = [f for f in ("_id", "code", "email", "status", "tier") if f not in stored]
+        s.check("required fields", "<all present>", missing or "<all present>", ok=not missing)
+        leaked = sorted(k for k in stored if any(w.lower() in k.lower() for w in _SENSITIVE))
+        s.check("credential keys", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[5/5] Repeat the same PATCH → idempotent, record unchanged"):
+    async with async_step("[5/5] Repeat the same PATCH → idempotent, record unchanged") as s:
         again = _data(await sa_partners_client.update_partner(partner_id, update))
-        for field, sent in update.items():
-            assert again.get(field) == sent, (
-                f"{field} changed on an identical repeat: {again.get(field)!r} != {sent!r}"
-            )
-        logger.info("CHECK repeat PATCH is idempotent → OK")
+        s.check_echo(update, again, tuple(update), label=f"{len(update)} fields after repeat PATCH")
 
     logger.info("RESULT: partner update verified by read-back for {} field(s)", len(update))
 
@@ -106,76 +97,81 @@ async def test_partner_api_partner_account_management_024(sa_partners_client, se
 
     gaps: list[str] = []
 
-    async with async_step("[2/5] Ghost and malformed id → must be refused", soft=gaps):
+    async with async_step("[2/5] Ghost and malformed id → must be refused", soft=gaps) as s:
         for label, bad in (("ghost", _GHOST), ("malformed", "not-an-id")):
             resp = await sa_partners_client.update_partner(
                 bad, {"name": "QA-AUTO nope"}, expected_status=None
             )
-            if resp.status_code < 400:
-                gaps.append(f"{label} id accepted with HTTP {resp.status_code}")
-            else:
-                logger.info("CHECK {} id → {} → OK", label, resp.status_code)
+            s.check(
+                f"HTTP status ({label} id)",
+                ">= 400 (refused)",
+                resp.status_code,
+                ok=resp.status_code >= 400,
+            )
 
-    async with async_step("[3/5] Enum outside the spec → 400 naming the allowed values", soft=gaps):
+    async with async_step(
+        "[3/5] Enum outside the spec → 400 naming the allowed values", soft=gaps
+    ) as s:
         resp = await sa_partners_client.update_partner(
             partner_id, {"type": "wizard"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(f"type='wizard' answered {resp.status_code}, expected 400")
-        elif missing := [t for t in _TYPES if t not in resp.text]:
-            gaps.append(f"the 400 for a bad type does not list {missing}")
-        else:
-            logger.info("CHECK invalid type → 400 listing every allowed value → OK")
+        s.check("HTTP status (type=wizard)", 400, resp.status_code)
+        if resp.status_code == 400:
+            missing = [t for t in _TYPES if t not in resp.text]
+            s.check("allowed types listed", "<all>", missing or "<all>", ok=not missing)
 
-    async with async_step("[4/5] An empty body is refused with 400 and changes nothing", soft=gaps):
+    async with async_step(
+        "[4/5] An empty body is refused with 400 and changes nothing", soft=gaps
+    ) as s:
         before = _data(await sa_partners_client.raw_get_partner(partner_id, expected_status=200))
         resp = await sa_partners_client.update_partner(partner_id, {}, expected_status=None)
         msg = str(resp.json().get("message") or "")
-        if resp.status_code != 400:
-            gaps.append(
-                f"an empty PATCH answered {resp.status_code}, expected 400 "
-                "'Please provide at least one field to update.'"
+        s.check("HTTP status (empty body)", 400, resp.status_code)
+        if resp.status_code == 400:
+            s.check(
+                "message",
+                "contains 'at least one field'",
+                msg,
+                ok="at least one field" in msg.lower(),
             )
-        elif "at least one field" not in msg.lower():
-            gaps.append(f"the 400 for an empty PATCH does not explain the rule — got {msg!r}")
-        else:
             after = _data(await sa_partners_client.raw_get_partner(partner_id, expected_status=200))
-            if after.get("name") != before.get("name"):
-                gaps.append("an empty PATCH changed the record despite the 400")
-            else:
-                logger.info("CHECK empty body → 400 'at least one field', no change → OK")
+            s.check("name (unchanged)", before.get("name"), after.get("name"))
 
-    async with async_step("[5/5] A field the DTO does not expose must not be writable", soft=gaps):
+    async with async_step(
+        "[5/5] A field the DTO does not expose must not be writable", soft=gaps
+    ) as s:
         # One field at a time, so the report names the one that breaks rather than "the
-        # payload". Sent together they returned 500 — see the 5xx branch below.
+        # payload". Sent together they returned 500. A 5xx must never happen (nor leak the
+        # storage engine's error); an overwritten `status` bypasses the approval FSM (PRD §12.1
+        # B3). BUG-API-024, confirm with BE.
         for field, attempted in (("_id", _GHOST), ("code", "QA-HACKED"), ("status", "active")):
             resp = await sa_partners_client.update_partner(
                 partner_id, {field: attempted}, expected_status=None
             )
             if resp.status_code >= 500:
-                gaps.append(
-                    f"PATCH with an undeclared field `{field}` answered HTTP "
-                    f"{resp.status_code} — a field the DTO does not expose must be ignored or "
-                    "refused with a 4xx, never crash the handler — and the body must not leak "
-                    f"the storage engine's own error. Body: {resp.text[:150]}. "
-                    "BUG-API-024, confirm with BE"
+                s.check(
+                    f"PATCH {{{field}: {attempted!r}}}",
+                    "ignored or 4xx (never 5xx)",
+                    f"{resp.status_code} {resp.text[:80]}",
+                    ok=False,
                 )
             elif resp.status_code < 400:
                 after = _data(
                     await sa_partners_client.raw_get_partner(partner_id, expected_status=200)
                 )
-                if str(after.get(field)) == attempted:
-                    gaps.append(
-                        f"`{field}` was overwritten through PATCH although UpdatePartnerDto "
-                        "does not expose it. `status` in particular bypasses the approval FSM "
-                        "(PRD §12.1 B3: SA Review -> Legal Countersign -> SA Final Approval) by "
-                        "moving a PENDING partner straight to active without the approve "
-                        "endpoint. BUG-API-024, confirm with BE"
-                    )
-                else:
-                    logger.info("CHECK undeclared `{}` ignored → OK", field)
+                s.check(
+                    f"stored {field} after PATCH",
+                    f"!= {attempted!r} (not writable)",
+                    after.get(field),
+                    ok=str(after.get(field)) != attempted,
+                )
             else:
-                logger.info("CHECK undeclared `{}` → {} → OK", field, resp.status_code)
+                s.check(
+                    f"PATCH {{{field}: {attempted!r}}}",
+                    "ignored or 4xx (never 5xx)",
+                    resp.status_code,
+                    ok=True,
+                )
 
     assert not gaps, "Gaps on PATCH /v1/sa/partners/{id}:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every invalid update refused, identifiers not writable")

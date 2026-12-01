@@ -63,6 +63,22 @@ class PartnerShellLocators:
     # (collapsed) / "Collapse sidebar" (expanded).
     SIDEBAR = "aside"
     SIDEBAR_EXPAND_TRIGGER = "button[aria-label='Expand sidebar']"
+    # Probed 2026-11-02: <aside data-state="collapsed|expanded">, 48 px wide collapsed (icon
+    # links named by aria-label) and 240 px expanded (labels shown, <main> pushed right to
+    # 240 px). It closes again after a nav click and on reload.
+    SIDEBAR_EXPAND_NAME = "Expand sidebar"
+    SIDEBAR_COLLAPSE_NAME = "Collapse sidebar"
+    SIDEBAR_WIDTH = {"collapsed": 48, "expanded": 240}
+    NAV_LABELS = ("Dashboard", "Deals", "Commissions", "My Clients", "Team", "Resources")
+    # Mobile (375 px, probed 2026-11-03): the sidebar is off-canvas; the top bar's
+    # "Open menu" button slides it in, and it closes again after a nav tap.
+    MOBILE_MENU_NAME = "Open menu"
+
+    # ── Colour theme (probed 2026-11-02) ──────────────────────────────────────
+    # The mode is a class on <html> ("light" / "dark") kept in localStorage "theme_mode";
+    # the switch is on the sign-in page only (none in the signed-in header or Profile).
+    THEME_STORAGE_KEY = "theme_mode"
+    THEMES = ("light", "dark")
 
     # ── Signed-out signal ─────────────────────────────────────────────────────
     # The portal sends an unauthenticated request to /login. A section's readiness
@@ -93,8 +109,61 @@ class PartnerShellLocators:
     # ── Shell chrome (renders on every section, even a broken one) ────────────
     # Asserting on these proves the SHELL loaded; it says nothing about the section,
     # which is exactly why section readiness uses SECTIONS[...]["marker"] in <main>.
-    BRAND_TEXT = "PARTNER PORTAL"
+    # The header lost its "PARTNER PORTAL" text (2026-10-22); it now shows the BlazeUp
+    # logo (accessible name "BlazeUp") + a "PARTNER" badge. The logo is the brand.
+    BRAND_TEXT = "PARTNER PORTAL"  # pre-2026-10-22 wording (gone)
+    BRAND_LOGO_NAME = "BlazeUp"
     PROFILE_BUTTON_NAME = "Open profile menu"
+
+    # ── Header controls (probed 2026-10-30) ───────────────────────────────────
+    # Profile menu = "Profile" + "Logout". The language button (accessible name
+    # "Language", visible text EN / VI) opens role=option items; the choice is kept in
+    # localStorage "pp_lang" and mirrored on <html lang>.
+    PROFILE_MENU_ITEMS = ("Profile", "Logout")
+    LANGUAGE_BUTTON_RE = r"^(Language|Ngôn ngữ|EN|VI)$"
+    LANGUAGES = {"English": "en", "Tiếng Việt": "vi"}
+    LANGUAGE_STORAGE_KEY = "pp_lang"
+    # Session token the portal keeps in sessionStorage (see partner-portal auth notes).
+    SESSION_TOKEN_KEY = "pp_refresh_token"
+    # Page titles per language (first heading in <main>), probed live 2026-10-30.
+    PAGE_TITLES = {
+        "en": {
+            "/dashboard": "Dashboard",
+            "/deals": "Deal Pipeline",
+            "/commissions": "Commissions",
+            "/clients": "My Clients",
+            "/team": "Team",
+            "/resources": "Resources",
+            "/profile": "Profile",
+        },
+        "vi": {
+            "/dashboard": "Tổng quan",
+            "/deals": "Danh sách giao dịch",
+            "/commissions": "Hoa hồng",
+            "/clients": "Khách hàng của tôi",
+            "/team": "Nhóm",
+            "/resources": "Tài nguyên",
+            "/profile": "Hồ sơ",
+        },
+    }
+    # Every signed-in route, for "a signed-out visitor is sent to /login" checks.
+    PROTECTED_ROUTES = (
+        "/dashboard",
+        "/deals",
+        "/commissions",
+        "/clients",
+        "/team",
+        "/resources",
+        "/profile",
+    )
+    # Unknown route (probed 2026-11-01): a bare page — no sidebar/header — "404", "The page
+    # you are looking for does not exist." and a "Back" button that goes back in history.
+    NOT_FOUND_CODE = "404"
+    NOT_FOUND_TEXT = "The page you are looking for does not exist."
+    NOT_FOUND_BACK = "Back"
+
+    # Portal data endpoints — a 2xx from one of these while signed out is a data leak.
+    DATA_API_RE = r"/sa-partners-api/v1/partner/(portal|directory)/"
 
     # ── Sidebar nav items + per-page READY_MARKER ─────────────────────────────
     # Key -> {label (sidebar text), route (path for goto), marker (page title in
@@ -117,6 +186,8 @@ class PartnerShellLocators:
         "dashboard": {"label": "Dashboard", "route": "/dashboard", "marker": "Pipeline Snapshot"},
         "deals": {"label": "Deals", "route": "/deals", "marker": "Deal Pipeline"},
         "commissions": {"label": "Commissions", "route": "/commissions", "marker": "Commissions"},
-        "directory": {"label": "Directory", "route": "/directory", "marker": "Directory"},
+        # Renamed 2026-10-22: the "Directory" nav item is now "Team" at /team (/directory
+        # redirects there). Key kept as "directory" so existing callers keep working.
+        "directory": {"label": "Team", "route": "/team", "marker": "Team"},
         "resources": {"label": "Resources", "route": "/resources", "marker": "Resources"},
     }

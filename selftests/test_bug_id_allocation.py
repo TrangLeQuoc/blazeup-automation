@@ -54,7 +54,7 @@ def test_the_tc_keyed_view_is_the_one_that_cannot_see_it(tmp_path):
     path = make_tracker(tmp_path, [("BUG-API-020", 2060234), ("BUG-API-021", None)])
     keyed = load_tracker(path)
     assert 2060234 in keyed
-    assert not [r for r in keyed.values() if r.bug_id == "BUG-API-021"], (
+    assert not [r for rows in keyed.values() for r in rows if r.bug_id == "BUG-API-021"], (
         "load_tracker is keyed by TC id — a TC-less row is absent BY DESIGN; "
         "that is why allocation must not read it"
     )

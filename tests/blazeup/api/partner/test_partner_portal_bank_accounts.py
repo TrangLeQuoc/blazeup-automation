@@ -20,7 +20,7 @@ from loguru import logger
 
 from utils.data_factory import make_partner_user
 from utils.log_helper import async_step
-from utils.partner_portal import mint_partner_session, partner_login, portal_client
+from utils.partner_portal import fixed_member_session
 
 # From partner-bank-account.schema.ts.
 _PAYOUT_METHODS = ("bank_transfer", "swift", "wise", "paypal")
@@ -74,26 +74,42 @@ def _rows(resp) -> list[dict]:
     return body["data"] if isinstance(body["data"], list) else [body["data"]]
 
 
-def _assert_no_raw_pii(resp, where: str) -> None:
-    """The raw identifiers must be absent as FIELDS and as VALUES anywhere in the body."""
+def _raw_pii(resp) -> list[str]:
+    """Raw identifiers found in the body, as VALUES anywhere or as FIELDS on a row (PRD §9.3)."""
     text = resp.text
-    for secret, name in (
-        (_ACCOUNT_NUMBER, "account number"),
-        (_ROUTING_NUMBER, "routing number"),
-        (_IBAN, "IBAN"),
-    ):
-        assert secret not in text, (
-            f"{where}: the full {name} ({secret}) is echoed back in the response body. PRD §9.3 "
-            "requires it be stored masked-for-display and never returned"
+    leaks = [
+        f"full {name}"
+        for secret, name in (
+            (_ACCOUNT_NUMBER, "account number"),
+            (_ROUTING_NUMBER, "routing number"),
+            (_IBAN, "IBAN"),
         )
+        if secret in text
+    ]
     for row in _rows(resp):
-        present = [f for f in _RAW_SECRET_FIELDS if f in row]
-        assert not present, f"{where}: raw field(s) {present} present on the row: {sorted(row)}"
+        leaks += [f"field `{f}`" for f in _RAW_SECRET_FIELDS if f in row]
+    return leaks
+
+
+def _check_no_raw_pii(s, resp, where: str) -> None:
+    leaks = _raw_pii(resp)
+    s.check(f"raw PII in {where}", "<none>", leaks or "<none>", ok=not leaks)
+
+
+async def _drop_accounts(portal) -> None:
+    """Cleanup on the shared partner: delete every payout account, non-primary ones first.
+
+    Only called by tests that asserted the list was EMPTY before they started, so everything
+    on file is theirs.
+    """
+    rows = _rows(await portal.list_bank_accounts())
+    for row in sorted(rows, key=lambda r: bool(r.get("isPrimary"))):
+        await portal.delete_bank_account(row["id"], expected_status=None)
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_commissions_payouts_016(sa_partners_client, settings, created_resources):
+async def test_partner_api_commissions_payouts_016(referral_portal, created_resources):
     """PARTNER_API_COMMISSIONS_PAYOUTS_016: payout account CRUD - sensitive fields never returned.
 
     Walks the whole chain a partner admin owns: list (empty) → add → add a second → promote the
@@ -107,93 +123,87 @@ async def test_partner_api_commissions_payouts_016(sa_partners_client, settings,
 
     Precondition: an ACTIVE partner with an ADMIN portal session and no payout accounts.
     """
-    async with async_step("[1/7] Setup: mint an active partner + admin portal session"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/7] Setup: the Referral partner's admin portal session"):
+        portal, partner_id, _uid = referral_portal
         logger.info("SETUP: partner={}", partner_id)
 
-    async with async_step("[2/7] The account list starts empty"):
+    async with async_step("[2/7] The account list starts empty") as s:
         resp = await portal.list_bank_accounts()
-        assert _rows(resp) == [], (
-            f"a fresh partner already holds {len(_rows(resp))} payout account(s) — the adds "
-            "below would prove nothing"
-        )
-        logger.info("CHECK payout list starts empty → OK")
+        s.check("accounts on file", 0, len(_rows(resp)))
+        assert not _rows(resp), "precondition: the shared Referral partner has a payout account"
+        created_resources.add(lambda: _drop_accounts(portal))
 
-    async with async_step("[3/7] Add an account → stored, masked, raw digits never returned"):
-        created = _rows(await portal.add_bank_account(_account_payload()))[0]
+    async with async_step("[3/7] Add an account → stored, masked, raw digits never returned") as s:
+        sent = _account_payload()
+        created = _rows(await portal.add_bank_account(sent))[0]
         first_id = created.get("id")
-        assert first_id, f"the created account carries no `id`: {sorted(created)}"
-        for field in ("label", "accountHolderName", "bankName", "countryCode", "currency"):
-            assert created[field] == _account_payload()[field], (
-                f"{field} came back as {created[field]!r}, not what was sent"
-            )
-        assert created["payoutMethod"] in _PAYOUT_METHODS, "payoutMethod outside the enum"
-        assert created["status"] in _STATUSES, f"status outside the enum: {created['status']!r}"
-        assert created["status"] == "unverified", (
-            f"a new account must start unverified, got {created['status']!r}"
+        s.check("id", "<assigned by server>", first_id, ok=bool(first_id))
+        s.check_echo(
+            sent, created, ("label", "accountHolderName", "bankName", "countryCode", "currency")
         )
+        s.check(
+            "payoutMethod",
+            f"one of {_PAYOUT_METHODS}",
+            created["payoutMethod"],
+            ok=created["payoutMethod"] in _PAYOUT_METHODS,
+        )
+        s.check("status", "unverified", created["status"])
         masked = created.get("accountNumberMasked") or ""
-        assert masked, "accountNumberMasked is missing — nothing to show the partner"
-        assert masked.endswith(_ACCOUNT_NUMBER[-4:]), (
-            f"the mask {masked!r} does not end with the real last 4 ({_ACCOUNT_NUMBER[-4:]})"
+        s.check(
+            "accountNumberMasked",
+            f"ends with {_ACCOUNT_NUMBER[-4:]}, not the full number",
+            masked,
+            ok=bool(masked)
+            and masked.endswith(_ACCOUNT_NUMBER[-4:])
+            and _ACCOUNT_NUMBER not in masked,
         )
-        assert _ACCOUNT_NUMBER not in masked, f"the mask {masked!r} IS the full account number"
-        logger.info("CHECK account stored and masked → OK (id={} mask={})", first_id, masked)
 
-    async with async_step("[4/7] The first account is primary automatically"):
+    async with async_step("[4/7] The first account is primary automatically") as s:
         resp = await portal.list_bank_accounts()
-        _assert_no_raw_pii(resp, "GET bank-accounts after the first add")
+        _check_no_raw_pii(s, resp, "GET list")
         rows = _rows(resp)
-        assert len(rows) == 1, f"expected exactly 1 account, got {len(rows)}"
-        assert rows[0]["isPrimary"] is True, (
-            "the only payout account on file is not primary — a partner would have no payout "
-            "destination"
-        )
-        logger.info("CHECK sole account auto-promoted to primary → OK")
+        s.check("accounts on file", 1, len(rows))
+        s.check("isPrimary", True, rows[0].get("isPrimary") if rows else None)
 
-    async with async_step("[5/7] Add a second account, then promote it → exactly one primary"):
+    async with async_step("[5/7] Add a second account, then promote it → exactly one primary") as s:
         second = _rows(await portal.add_bank_account(_swift_payload()))[0]
         second_id = second["id"]
-        assert second.get("ibanMasked"), "ibanMasked is missing on the SWIFT account"
-        assert _IBAN not in (second.get("ibanMasked") or ""), "the IBAN mask IS the full IBAN"
+        iban_masked = second.get("ibanMasked") or ""
+        s.check(
+            "ibanMasked",
+            "<masked, not the full IBAN>",
+            iban_masked,
+            ok=bool(iban_masked) and _IBAN not in iban_masked,
+        )
 
         resp = await portal.set_primary_bank_account(second_id)
-        _assert_no_raw_pii(resp, "PATCH set-primary")
+        _check_no_raw_pii(s, resp, "PATCH set-primary")
         rows = _rows(resp)
-        assert len(rows) == 2, f"set-primary returned {len(rows)} account(s), expected the full 2"
-        primaries = [r["id"] for r in rows if r.get("isPrimary")]
-        assert primaries == [second_id], (
-            f"after promoting {second_id} the primaries are {primaries} — the write must promote "
-            "one and demote every other in the same atomic operation"
-        )
-        logger.info("CHECK promote demotes the previous primary → OK ({} accounts)", len(rows))
+        s.check("accounts returned", 2, len(rows))
+        s.check("primary ids", [second_id], [r["id"] for r in rows if r.get("isPrimary")])
 
-    async with async_step("[6/7] Remove the non-primary account → the other survives"):
+    async with async_step("[6/7] Remove the non-primary account → the other survives") as s:
         resp = await portal.delete_bank_account(first_id)
-        _assert_no_raw_pii(resp, "DELETE non-primary")
+        _check_no_raw_pii(s, resp, "DELETE non-primary")
         remaining = _rows(resp)
-        assert [r["id"] for r in remaining] == [second_id], (
-            f"after removing {first_id} the remaining ids are {[r['id'] for r in remaining]}"
-        )
-        assert remaining[0]["isPrimary"] is True, "the surviving account lost its primary flag"
-        logger.info("CHECK non-primary removed, primary survives → OK")
+        s.check("remaining ids", [second_id], [r["id"] for r in remaining])
+        s.check("survivor isPrimary", True, remaining[0].get("isPrimary") if remaining else None)
 
-    async with async_step("[7/7] Remove the last account → the primary may go when it is last"):
+    async with async_step(
+        "[7/7] Remove the last account → the primary may go when it is last"
+    ) as s:
         resp = await portal.delete_bank_account(second_id)
-        assert _rows(resp) == [], f"expected an empty list, got {_rows(resp)}"
-        assert _rows(await portal.list_bank_accounts()) == [], (
-            "the list still returns accounts after both were removed"
-        )
-        logger.info("CHECK last account (primary) removable → OK, list empty again")
+        s.check("accounts in DELETE response", 0, len(_rows(resp)))
+        s.check("accounts on re-GET", 0, len(_rows(await portal.list_bank_accounts())))
 
     logger.info("RESULT: payout CRUD verified end to end — no raw PII returned at any step")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_commissions_payouts_021(sa_partners_client, settings, created_resources):
+async def test_partner_api_commissions_payouts_021(
+    referral_portal, sa_partners_client, settings, created_resources
+):
     """PARTNER_API_COMMISSIONS_PAYOUTS_021: payout account invalid input and non-admin - refused.
 
     Negative counterpart of _016, covering three distinct refusal classes:
@@ -208,30 +218,25 @@ async def test_partner_api_commissions_payouts_021(sa_partners_client, settings,
     All cases run and failures are collected.
     """
     async with async_step(
-        "[1/5] Setup: an admin session, plus a VIEWER session on the same partner"
+        "[1/5] Setup: the Referral admin session, plus its fixed VIEWER member's session"
     ):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+        portal, partner_id, _uid = referral_portal
+        existing = _rows(await portal.list_bank_accounts())
+        assert not existing, "precondition: the shared Referral partner has a payout account"
+        created_resources.add(lambda: _drop_accounts(portal))
 
-        invited = await sa_partners_client.invite_partner_user(
-            make_partner_user(partner_id, role="viewer")
+        member = await fixed_member_session(
+            sa_partners_client, settings, role="viewer", partner="referral"
         )
-        viewer_creds = invited.data
-        anon = portal_client(settings)
-        try:
-            login = await partner_login(anon, viewer_creds["email"], viewer_creds["tempPassword"])
-            viewer_token = login.json().get("accessToken")
-        finally:
-            await anon.close()
-        assert viewer_token, "precondition: the viewer user must be able to log in"
-        viewer = portal_client(settings, token=viewer_token)
+        viewer = member.portal
         created_resources.add(viewer.close)
-        logger.info("SETUP: partner={} + viewer session {}", partner_id, viewer_creds["email"])
+        logger.info("SETUP: partner={} + viewer session {}", partner_id, member.email)
 
     gaps: list[str] = []
 
-    async with async_step("[2/5] Every required field missing in turn → 400 naming it", soft=gaps):
+    async with async_step(
+        "[2/5] Every required field missing in turn → 400 naming it", soft=gaps
+    ) as s:
         required = (
             "label",
             "accountHolderName",
@@ -244,79 +249,62 @@ async def test_partner_api_commissions_payouts_021(sa_partners_client, settings,
             payload = _account_payload()
             payload.pop(field)
             r = await portal.add_bank_account(payload, expected_status=None)
-            if r.status_code != 400:
-                gaps.append(f"omitting `{field}` answered {r.status_code}, expected 400")
-            elif field not in r.text:
-                gaps.append(
-                    f"the 400 for a missing `{field}` does not name the field: {r.text[:140]}"
-                )
-            else:
-                logger.info("CHECK missing {} → 400 naming it → OK", field)
+            s.check(
+                f"missing {field}",
+                "400 naming the field",
+                r.status_code if field in r.text else f"{r.status_code} (field not named)",
+                ok=r.status_code == 400 and field in r.text,
+            )
 
     async with async_step(
         "[3/5] A payoutMethod outside the enum → 400 listing the allowed ones", soft=gaps
-    ):
+    ) as s:
         r = await portal.add_bank_account(
             _account_payload(payoutMethod="carrier_pigeon"), expected_status=None
         )
-        if r.status_code != 400:
-            gaps.append(f"payoutMethod='carrier_pigeon' answered {r.status_code}, expected 400")
-        elif missing := [m for m in _PAYOUT_METHODS if m not in r.text]:
-            gaps.append(f"the 400 for a bad payoutMethod does not list {missing}")
-        else:
-            logger.info("CHECK bad payoutMethod → 400 listing every method → OK")
+        s.check("HTTP status", 400, r.status_code)
+        if r.status_code == 400:
+            missing = [m for m in _PAYOUT_METHODS if m not in r.text]
+            s.check("allowed methods listed", "<all>", missing or "<all>", ok=not missing)
 
     async with async_step(
         "[4/5] State guards: ghost id, and removing the primary while others exist", soft=gaps
-    ):
+    ) as s:
         first = _rows(await portal.add_bank_account(_account_payload()))[0]
         second = _rows(await portal.add_bank_account(_swift_payload()))[0]
         # `first` was added first, so it is the primary; `second` is not.
         r = await portal.delete_bank_account(first["id"], expected_status=None)
-        if r.status_code != 409:
-            gaps.append(
-                f"removing the PRIMARY account while another exists answered {r.status_code}, "
-                "expected 409 — the partner would be left with no payout destination chosen"
-            )
-        else:
-            logger.info("CHECK remove primary while others exist → 409 → OK")
+        s.check("DELETE primary while others exist", 409, r.status_code)
 
         for label, call in (
             ("DELETE", portal.delete_bank_account(_GHOST, expected_status=None)),
             ("PATCH primary", portal.set_primary_bank_account(_GHOST, expected_status=None)),
         ):
             r = await call
-            if r.status_code < 400:
-                gaps.append(f"{label} on a ghost account id answered {r.status_code}, expected 4xx")
-            elif r.status_code >= 500:
-                gaps.append(f"{label} on a ghost account id crashed the service ({r.status_code})")
-            else:
-                logger.info("CHECK {} ghost id → {} → OK", label, r.status_code)
+            s.check(
+                f"{label} ghost id",
+                "4xx (not 2xx, not 5xx)",
+                r.status_code,
+                ok=400 <= r.status_code < 500,
+            )
 
         # Leave the partner clean for the role checks below.
         await portal.delete_bank_account(second["id"])
         await portal.delete_bank_account(first["id"])
 
-    async with async_step("[5/5] A VIEWER is refused 403 on all four routes", soft=gaps):
-        checks = (
+    async with async_step("[5/5] A VIEWER is refused 403 on all four routes", soft=gaps) as s:
+        calls = (
             ("GET list", viewer.list_bank_accounts(expected_status=None)),
             ("POST add", viewer.add_bank_account(_account_payload(), expected_status=None)),
             ("PATCH primary", viewer.set_primary_bank_account(_GHOST, expected_status=None)),
             ("DELETE", viewer.delete_bank_account(_GHOST, expected_status=None)),
         )
-        for label, call in checks:
+        for label, call in calls:
             r = await call
-            if r.status_code != 403:
-                gaps.append(
-                    f"a VIEWER got {r.status_code} on {label}, expected 403. Payout banking "
-                    "details are admin-only (PRD §9.3)"
-                )
-            else:
-                logger.info("CHECK viewer {} → 403 → OK", label)
+            s.check(f"viewer {label}", 403, r.status_code)
 
         leftover = _rows(await portal.list_bank_accounts())
-        if leftover:
-            gaps.append(f"the refused viewer writes still created {len(leftover)} account(s)")
+        s.check("accounts created by refused viewer writes", 0, len(leftover))
 
     assert not gaps, "Gaps on the payout account routes:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: validation, state guards and admin-only access all enforced")
@@ -324,7 +312,7 @@ async def test_partner_api_commissions_payouts_021(sa_partners_client, settings,
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_commissions_payouts_022(sa_partners_client, settings, created_resources):
+async def test_partner_api_commissions_payouts_022(referral_portal, created_resources):
     """PARTNER_API_COMMISSIONS_PAYOUTS_022: adding the same payout account twice - rejected.
 
     Rule 8 (duplicate/idempotency) as its own TC. The backend's answer is explicit and is
@@ -338,53 +326,47 @@ async def test_partner_api_commissions_payouts_022(sa_partners_client, settings,
 
     Precondition: an ACTIVE partner with an ADMIN portal session and no payout accounts.
     """
-    async with async_step("[1/4] Setup: partner + admin session + one account on file"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step(
+        "[1/4] Setup: the Referral partner's admin session + one account on file"
+    ):
+        portal, partner_id, _uid = referral_portal
 
+        existing = _rows(await portal.list_bank_accounts())
+        assert not existing, "precondition: the shared Referral partner has a payout account"
+        created_resources.add(lambda: _drop_accounts(portal))
         first = _rows(await portal.add_bank_account(_account_payload()))[0]
         logger.info("SETUP: partner={} account={}", partner_id, first["id"])
 
-    async with async_step("[2/4] Resending the identical payload → 400, and still ONE account"):
+    async with async_step(
+        "[2/4] Resending the identical payload → 400, and still ONE account"
+    ) as s:
         r = await portal.add_bank_account(_account_payload(), expected_status=None)
-        assert r.status_code == 400, (
-            f"the duplicate was answered {r.status_code}, expected 400. Two payout accounts with "
-            f"the same number would split the partner's payouts: {r.text[:200]}"
+        s.check("HTTP status (duplicate)", 400, r.status_code)
+        s.check(
+            "message",
+            "contains 'already on file'",
+            r.text[:120],
+            ok="already on file" in r.text.lower(),
         )
-        assert "already on file" in r.text.lower(), (
-            f"the 400 does not say the account is already on file: {r.text[:200]}"
-        )
-        rows = _rows(await portal.list_bank_accounts())
-        assert len(rows) == 1, f"after the rejected duplicate the partner holds {len(rows)}"
-        logger.info("CHECK duplicate → 400 and still exactly 1 account → OK")
+        s.check("accounts on file", 1, len(_rows(await portal.list_bank_accounts())))
 
-    async with async_step("[3/4] The match is on the normalised value, not the literal string"):
+    async with async_step(
+        "[3/4] The match is on the normalised value, not the literal string"
+    ) as s:
         spaced = _account_payload(accountNumber=" 0001 2345 6789 ", label="QA-AUTO spaced resend")
         r = await portal.add_bank_account(spaced, expected_status=None)
         if r.status_code == 400:
-            logger.info("CHECK spaced resend also caught as duplicate → OK")
+            s.check("HTTP status (spaced resend)", 400, r.status_code)
         else:
-            rows = _rows(await portal.list_bank_accounts())
-            assert len(rows) == 1, (
-                f"the same account number with spaces was accepted ({r.status_code}) and the "
-                f"partner now holds {len(rows)} accounts. `normaliseAccountField` is meant to "
-                "strip formatting before comparing — confirm with BE"
-            )
+            # Accepted — still fine only if no second account was actually stored.
+            n = len(_rows(await portal.list_bank_accounts()))
+            s.check(f"accounts on file (spaced resend → {r.status_code})", 1, n)
 
-    async with async_step("[4/4] A genuinely different account is still accepted"):
+    async with async_step("[4/4] A genuinely different account is still accepted") as s:
         second = _rows(await portal.add_bank_account(_swift_payload()))[0]
-        assert second["id"] != first["id"], "the second account reused the first one's id"
+        s.check("second id", f"!= {first['id']}", second["id"], ok=second["id"] != first["id"])
         rows = _rows(await portal.list_bank_accounts())
-        assert len(rows) == 2, (
-            f"a different account was rejected — the duplicate guard is over-broad "
-            f"({len(rows)} account(s) on file)"
-        )
-        primaries = [r["id"] for r in rows if r.get("isPrimary")]
-        assert primaries == [first["id"]], (
-            f"adding a second account moved the primary to {primaries}; it must stay with "
-            f"{first['id']} unless isPrimary was requested"
-        )
-        logger.info("CHECK distinct account accepted, primary unchanged → OK")
+        s.check("accounts on file", 2, len(rows))
+        s.check("primary ids", [first["id"]], [r["id"] for r in rows if r.get("isPrimary")])
 
     logger.info("RESULT: duplicate rejected, one account on file, distinct account still allowed")

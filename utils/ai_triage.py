@@ -107,7 +107,7 @@ Return ONLY a JSON object (no markdown fences, no prose) with this exact shape:
       "recommendation": "<one short sentence>"
     }
   ],
-  "summary": "<2-3 sentence overall verdict for the whole run>"
+  "summary": "<1-2 sentences about THESE signatures only — never about the run as a whole, and never a statement that nothing else is wrong: the signatures above are a subset, the rest were already classified by rules>"
 }
 """
 
@@ -463,6 +463,16 @@ def classify_unknown_groups(groups: list[FailGroup], *, provider: str, model: st
             summaries.append(result["summary"])
 
     summary = " ".join(summaries) or "Classified distinct failure causes via the LLM."
+    # State the scope. The model only ever sees the UNKNOWN signatures, yet it writes as if
+    # it had judged everything: asked to classify 1 of 20 causes (a network reset) it
+    # answered "No UI or application bugs were detected in this run" while 18 app/test
+    # defects sat in the same report (2026-10-14).
+    total = len(groups)
+    if len(unknown) < total:
+        summary = (
+            f"LLM verdict on {len(unknown)} of {total} distinct cause(s) — the rest were "
+            f"rule-classified and are NOT covered by this sentence: {summary}"
+        )
     if dropped:
         summary += (
             f" NOTE: {dropped} additional distinct signature(s) exceeded the "

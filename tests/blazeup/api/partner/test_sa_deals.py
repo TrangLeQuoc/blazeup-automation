@@ -13,7 +13,13 @@ import asyncio
 import pytest
 from loguru import logger
 
-from utils.data_factory import make_deal, make_partner, make_prospect, make_win_intake
+from utils.data_factory import (
+    make_custom_plan_deal,
+    make_deal,
+    make_partner,
+    make_prospect,
+    make_win_intake,
+)
 from utils.log_helper import async_step
 
 # A syntactically valid Mongo ObjectId that does not exist — for "not found" tests.
@@ -36,11 +42,17 @@ async def test_partner_api_deal_registration_pipeline_001(sa_deals_client, seede
         partner = await seeded_partner(approve=True)
         pid = partner.partner_id
         plan_id = await sa_deals_client.pick_billing_plan_id()
+        # The deal is denominated in the PLAN's currency. Since 2026-10-20 the payload must
+        # not carry `currency` at all when a catalog plan is used (400 "An existing plan
+        # already sets the billing cycle and currency"), so it is read here only to assert
+        # that the BE took it from the plan — the fix for BUG-API-051.
+        plan_currency = await sa_deals_client.get_plan_currency(plan_id)
         payload = make_deal(pid, plan_id, dealType="referral")
         logger.info(
-            "SETUP: partner {} + plan '{}'; prospect='{}'",
+            "SETUP: partner {} + plan '{}' ({}); prospect='{}'",
             partner.data.get("code"),
             plan_id,
+            plan_currency,
             payload["prospectName"],
         )
 
@@ -48,15 +60,15 @@ async def test_partner_api_deal_registration_pipeline_001(sa_deals_client, seede
         resp = await sa_deals_client.register_deal(payload)
         deal_id = resp.deal_id
 
-    async with async_step("[2/5] Verify the deal is accepted + persisted"):
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should confirm the registration"
-        assert deal_id, "registered deal must have a server-assigned id (_id)"
-        logger.info("CHECK registered → OK (HTTP 201, id={}, message='{}')", deal_id, resp.message)
+    async with async_step("[2/5] Verify the deal is accepted + persisted") as s:
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("_id", "<assigned by server>", deal_id, ok=bool(deal_id))
+        s.check("message", "<confirms registration>", resp.message, ok=bool(resp.message))
 
-    async with async_step("[3/5] Verify EVERY submitted field is stored (no silent mutation)"):
-        # echo-check all sent fields except the date (BE returns it as an ISO datetime)
-        for field in (
+    async with async_step("[3/5] Verify EVERY submitted field is stored (no silent mutation)") as s:
+        # Echo-check the sent fields as ONE criterion naming whatever diverged — ten
+        # separate checks would push the expect/actual lines past readability.
+        echoed = (
             "partnerId",
             "dealType",
             "prospectName",
@@ -66,33 +78,35 @@ async def test_partner_api_deal_registration_pipeline_001(sa_deals_client, seede
             "estimatedAcvCents",
             "planId",
             "notes",
-        ):
-            assert resp.data.get(field) == payload[field], (
-                f"stored {field}={resp.data.get(field)!r} must match sent {payload[field]!r}"
-            )
-        # expectedCloseDate is normalized to an ISO datetime — assert the date part
-        assert str(resp.data.get("expectedCloseDate", "")).startswith(
-            payload["expectedCloseDate"]
-        ), "stored expectedCloseDate must preserve the requested date"
-        logger.info("CHECK echo → OK (all {} submitted fields stored as sent)", 10)
+        )
+        s.check_echo(payload, resp.data, echoed)
+        # expectedCloseDate is normalized to an ISO datetime — only the date part survives.
+        close_date = str(resp.data.get("expectedCloseDate", ""))
+        s.check(
+            "expectedCloseDate",
+            f"starts with {payload['expectedCloseDate']}",
+            close_date,
+            ok=close_date.startswith(payload["expectedCloseDate"]),
+        )
+        # Not sent, so not echoed: the catalog plan decides it (BUG-API-051).
+        s.check("currency (decided by the plan)", plan_currency, resp.data.get("currency"))
 
-    async with async_step("[4/5] Verify lifecycle: status 'registered' + protection window opened"):
-        assert resp.data.get("status") == "registered", (
-            f"new deal must start 'registered', got {resp.data.get('status')!r}"
+    async with async_step(
+        "[4/5] Verify lifecycle: status 'registered' + protection window opened"
+    ) as s:
+        s.check("status", "registered", resp.data.get("status"))
+        s.check(
+            "protectionExpiresAt",
+            "<set>",
+            resp.data.get("protectionExpiresAt"),
+            ok=bool(resp.data.get("protectionExpiresAt")),
         )
-        assert resp.data.get("protectionExpiresAt"), "registered deal must have a protection window"
-        assert resp.data.get("conflictStatus") == "none", (
-            f"a fresh deal must have conflictStatus 'none', got {resp.data.get('conflictStatus')!r}"
-        )
-        logger.info(
-            "CHECK lifecycle → OK (status='registered', protectionExpiresAt set, no conflict)"
-        )
+        s.check("conflictStatus", "none", resp.data.get("conflictStatus"))
 
-    async with async_step("[5/5] Verify the deal is retrievable via GET /v1/sa/deals/{id}"):
+    async with async_step("[5/5] Verify the deal is retrievable via GET /v1/sa/deals/{id}") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.deal_id == deal_id, "GET by id must return the same deal"
-        assert fetched.data.get("status") == "registered", "fetched deal must be 'registered'"
-        logger.info("CHECK retrievable → OK (GET by id returns the registered deal)")
+        s.check("_id", deal_id, fetched.deal_id)
+        s.check("status", "registered", fetched.data.get("status"))
 
     logger.info("RESULT: deal {} registered for partner {}", deal_id, partner.data.get("code"))
 
@@ -117,45 +131,49 @@ async def test_partner_api_deal_registration_pipeline_002(sa_deals_client, seede
         payload = make_deal(pid, plan_id, dealType="reseller")
         logger.info("SETUP: reseller deal payload ready (partner {})", partner.data.get("code"))
 
-    async with async_step("[1/3] Register the reseller deal"):
+    async with async_step("[1/3] Register the reseller deal") as s:
         resp = await sa_deals_client.register_deal(payload)
         deal_id = resp.deal_id
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert deal_id, "registered deal must have a server-assigned id (_id)"
-        logger.info("CHECK registered → OK (HTTP 201, id={})", deal_id)
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("_id", "<assigned by server>", deal_id, ok=bool(deal_id))
+        assert deal_id, (
+            "registered deal must have a server-assigned id (_id)"
+        )  # steps below need it
 
-    async with async_step("[2/3] Verify billing model 'reseller' is stored + fields echoed"):
-        assert resp.data.get("dealType") == "reseller", (
-            f"billing model must be stored as 'reseller', got {resp.data.get('dealType')!r}"
+    async with async_step("[2/3] Verify billing model 'reseller' is stored + fields echoed") as s:
+        s.check("dealType", "reseller", resp.data.get("dealType"))
+        s.check_echo(
+            payload,
+            resp.data,
+            (
+                "partnerId",
+                "prospectName",
+                "prospectEmail",
+                "prospectPhone",
+                "prospectCountry",
+                "estimatedAcvCents",
+                "planId",
+                "notes",
+            ),
         )
-        for field in (
-            "partnerId",
-            "prospectName",
-            "prospectEmail",
-            "prospectPhone",
-            "prospectCountry",
-            "estimatedAcvCents",
-            "planId",
-            "notes",
-        ):
-            assert resp.data.get(field) == payload[field], (
-                f"stored {field}={resp.data.get(field)!r} must match sent {payload[field]!r}"
-            )
-        assert str(resp.data.get("expectedCloseDate", "")).startswith(
-            payload["expectedCloseDate"]
-        ), "stored expectedCloseDate must preserve the requested date"
-        logger.info("CHECK reseller → OK (dealType='reseller' stored, all fields echoed)")
+        close_date = str(resp.data.get("expectedCloseDate", ""))
+        s.check(
+            "expectedCloseDate",
+            f"starts with {payload['expectedCloseDate']}",
+            close_date,
+            ok=close_date.startswith(payload["expectedCloseDate"]),
+        )
 
-    async with async_step("[3/3] Verify lifecycle + retrievable (GET by id)"):
-        assert resp.data.get("status") == "registered", (
-            f"new deal must start 'registered', got {resp.data.get('status')!r}"
+    async with async_step("[3/3] Verify lifecycle + retrievable (GET by id)") as s:
+        s.check("status", "registered", resp.data.get("status"))
+        s.check(
+            "protectionExpiresAt",
+            "<set>",
+            resp.data.get("protectionExpiresAt"),
+            ok=bool(resp.data.get("protectionExpiresAt")),
         )
-        assert resp.data.get("protectionExpiresAt"), "registered deal must have a protection window"
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.data.get("dealType") == "reseller", (
-            "fetched deal must keep dealType 'reseller'"
-        )
-        logger.info("CHECK lifecycle → OK (registered, protection set, reseller persisted)")
+        s.check("dealType after GET", "reseller", fetched.data.get("dealType"))
 
     logger.info(
         "RESULT: reseller deal {} registered for partner {}", deal_id, partner.data.get("code")
@@ -184,47 +202,51 @@ async def test_partner_api_deal_registration_pipeline_003(sa_deals_client, seede
         payload = make_deal(pid, plan_id, dealType="co_sell")
         logger.info("SETUP: co-sell deal payload ready (partner {})", partner.data.get("code"))
 
-    async with async_step("[1/3] Register the co-sell deal"):
+    async with async_step("[1/3] Register the co-sell deal") as s:
         resp = await sa_deals_client.register_deal(payload)
         deal_id = resp.deal_id
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert deal_id, "registered deal must have a server-assigned id (_id)"
-        logger.info("CHECK registered → OK (HTTP 201, id={})", deal_id)
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("_id", "<assigned by server>", deal_id, ok=bool(deal_id))
+        assert deal_id, (
+            "registered deal must have a server-assigned id (_id)"
+        )  # steps below need it
 
     async with async_step(
         "[2/3] Verify co-sell metadata (dealType='co_sell') stored + fields echoed"
-    ):
-        assert resp.data.get("dealType") == "co_sell", (
-            f"co-sell metadata must be stored as dealType 'co_sell', got {resp.data.get('dealType')!r}"
+    ) as s:
+        s.check("dealType", "co_sell", resp.data.get("dealType"))
+        s.check_echo(
+            payload,
+            resp.data,
+            (
+                "partnerId",
+                "prospectName",
+                "prospectEmail",
+                "prospectPhone",
+                "prospectCountry",
+                "estimatedAcvCents",
+                "planId",
+                "notes",
+            ),
         )
-        for field in (
-            "partnerId",
-            "prospectName",
-            "prospectEmail",
-            "prospectPhone",
-            "prospectCountry",
-            "estimatedAcvCents",
-            "planId",
-            "notes",
-        ):
-            assert resp.data.get(field) == payload[field], (
-                f"stored {field}={resp.data.get(field)!r} must match sent {payload[field]!r}"
-            )
-        assert str(resp.data.get("expectedCloseDate", "")).startswith(
-            payload["expectedCloseDate"]
-        ), "stored expectedCloseDate must preserve the requested date"
-        logger.info("CHECK co-sell → OK (dealType='co_sell' stored, all fields echoed)")
+        close_date = str(resp.data.get("expectedCloseDate", ""))
+        s.check(
+            "expectedCloseDate",
+            f"starts with {payload['expectedCloseDate']}",
+            close_date,
+            ok=close_date.startswith(payload["expectedCloseDate"]),
+        )
 
-    async with async_step("[3/3] Verify lifecycle + retrievable (GET by id)"):
-        assert resp.data.get("status") == "registered", (
-            f"new deal must start 'registered', got {resp.data.get('status')!r}"
+    async with async_step("[3/3] Verify lifecycle + retrievable (GET by id)") as s:
+        s.check("status", "registered", resp.data.get("status"))
+        s.check(
+            "protectionExpiresAt",
+            "<set>",
+            resp.data.get("protectionExpiresAt"),
+            ok=bool(resp.data.get("protectionExpiresAt")),
         )
-        assert resp.data.get("protectionExpiresAt"), "registered deal must have a protection window"
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.data.get("dealType") == "co_sell", (
-            "fetched deal must keep dealType 'co_sell'"
-        )
-        logger.info("CHECK lifecycle → OK (registered, protection set, co_sell persisted)")
+        s.check("dealType after GET", "co_sell", fetched.data.get("dealType"))
 
     logger.info(
         "RESULT: co-sell deal {} registered for partner {}", deal_id, partner.data.get("code")
@@ -256,29 +278,26 @@ async def test_partner_api_deal_registration_pipeline_004(sa_deals_client, seede
             prospect["prospectName"],
         )
 
-    async with async_step("[1/3] Partner 1 registers the deal first (no conflict)"):
+    async with async_step("[1/3] Partner 1 registers the deal first (no conflict)") as s:
         deal_a = await sa_deals_client.register_deal(make_deal(p1.partner_id, plan_id, **prospect))
-        assert deal_a.data.get("conflictStatus") == "none", "first deal must have no conflict"
-        logger.info("CHECK first deal → OK (id={}, conflictStatus='none')", deal_a.deal_id)
+        s.check("conflictStatus", "none", deal_a.data.get("conflictStatus"))
 
-    async with async_step("[2/3] Partner 2 registers the SAME prospect → conflict flagged"):
+    async with async_step("[2/3] Partner 2 registers the SAME prospect → conflict flagged") as s:
         deal_b = await sa_deals_client.register_deal(make_deal(p2.partner_id, plan_id, **prospect))
-        assert deal_b.deal_id, "second deal should still be created (flagged, not rejected)"
-        assert deal_b.data.get("conflictStatus") == "flagged", (
-            f"second deal must raise conflict, got conflictStatus={deal_b.data.get('conflictStatus')!r}"
-        )
         conflicting_ids = deal_b.data.get("conflictingDealIds") or []
-        assert deal_a.deal_id in conflicting_ids, (
-            f"conflictingDealIds must include the first registered deal, got {conflicting_ids}"
+        s.check("_id", "<created, flagged not rejected>", deal_b.deal_id, ok=bool(deal_b.deal_id))
+        s.check("conflictStatus", "flagged", deal_b.data.get("conflictStatus"))
+        s.check(
+            "conflictingDealIds",
+            f"contains deal A {deal_a.deal_id}",
+            conflicting_ids,
+            ok=deal_a.deal_id in conflicting_ids,
         )
-        logger.info(
-            "CHECK conflict → OK (conflictStatus='flagged', conflictingDealIds={})", conflicting_ids
-        )
+        assert deal_b.deal_id, "second deal must exist for the GET below"
 
-    async with async_step("[3/3] Verify the conflict persisted via GET /v1/sa/deals/{id}"):
+    async with async_step("[3/3] Verify the conflict persisted via GET /v1/sa/deals/{id}") as s:
         fetched = await sa_deals_client.get_deal(deal_b.deal_id)
-        assert fetched.data.get("conflictStatus") == "flagged", "fetched deal must stay flagged"
-        logger.info("CHECK persisted → OK (GET returns conflictStatus='flagged')")
+        s.check("conflictStatus after GET", "flagged", fetched.data.get("conflictStatus"))
 
     logger.info("RESULT: cross-partner same-prospect deal flagged as conflict")
 
@@ -306,31 +325,30 @@ async def test_partner_api_deal_registration_pipeline_022(sa_deals_client, seede
             prospect["prospectName"],
         )
 
-    async with async_step("[1/3] First registration by the partner succeeds (registered)"):
+    async with async_step("[1/3] First registration by the partner succeeds (registered)") as s:
         first = await sa_deals_client.register_deal(make_deal(pid, plan_id, **prospect))
+        s.check("_id", "<assigned by server>", first.deal_id, ok=bool(first.deal_id))
+        s.check("conflictStatus", "none", first.data.get("conflictStatus"))
         assert first.deal_id, "precondition: first deal must be created"
-        assert first.data.get("conflictStatus") == "none", "first deal must have no conflict"
-        logger.info("CHECK first → OK (id={}, conflictStatus='none')", first.deal_id)
 
-    async with async_step("[2/3] SAME partner re-registers the SAME prospect → 400 duplicate"):
+    async with async_step("[2/3] SAME partner re-registers the SAME prospect → 400 duplicate") as s:
         r = await sa_deals_client.raw_register_deal(
             make_deal(pid, plan_id, **prospect), expected_status=None
         )
-        assert r.status_code == 400, (
-            f"duplicate by the same partner must be rejected with 400, got {r.status_code}"
-        )
         msg = str(r.json().get("message") or "")
-        assert "already exists" in msg.lower(), (
-            f"rejection should explain an active deal already exists, got message={msg!r}"
-        )
-        logger.info("CHECK duplicate → OK (400, msg~'already exists')")
+        s.check("HTTP status", 400, r.status_code)
+        s.check("message", "contains 'already exists'", msg, ok="already exists" in msg.lower())
 
-    async with async_step("[3/3] No second deal was created (hard reject, not the flagged path)"):
+    async with async_step(
+        "[3/3] No second deal was created (hard reject, not the flagged path)"
+    ) as s:
         data = r.json().get("data") or {}
-        assert not (data.get("_id") or data.get("id")), (
-            "a rejected duplicate must NOT create a second deal"
+        s.check(
+            "deal id in the rejection body",
+            "<none>",
+            data.get("_id") or data.get("id") or "<none>",
+            ok=not (data.get("_id") or data.get("id")),
         )
-        logger.info("CHECK no-op → OK (no second deal id; differs from _004 cross-partner flag)")
 
     logger.info("RESULT: same-partner duplicate deal rejected (400, no second deal created)")
 
@@ -361,30 +379,30 @@ async def test_partner_api_deal_registration_pipeline_008(sa_deals_client, seede
         )
         logger.info("SETUP: deal {} registered for partner {}", deal_id, partner.data.get("code"))
 
-    async with async_step("[1/3] Approve the registered deal"):
+    async with async_step("[1/3] Approve the registered deal") as s:
         resp = await sa_deals_client.approve_deal(deal_id, review_notes="QA-AUTO approve")
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.data.get("status") == "approved", (
-            f"deal must become 'approved', got {resp.data.get('status')!r}"
-        )
-        logger.info("CHECK approved → OK (HTTP 201, status='approved')")
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("status", "approved", resp.data.get("status"))
 
-    async with async_step("[2/3] Verify the reviewer is stamped (reviewedAt + reviewedBy)"):
-        assert resp.data.get("reviewedAt"), "approval must stamp `reviewedAt`"
-        assert resp.data.get("reviewedBy"), "approval must stamp `reviewedBy`"
-        logger.info(
-            "CHECK reviewer → OK (reviewedBy='{}', reviewedAt set)", resp.data.get("reviewedBy")
+    async with async_step("[2/3] Verify the reviewer is stamped (reviewedAt + reviewedBy)") as s:
+        s.check(
+            "reviewedAt", "<set>", resp.data.get("reviewedAt"), ok=bool(resp.data.get("reviewedAt"))
+        )
+        s.check(
+            "reviewedBy", "<set>", resp.data.get("reviewedBy"), ok=bool(resp.data.get("reviewedBy"))
         )
 
-    async with async_step("[3/3] Verify rate + rate table version are stamped (per plan)"):
+    async with async_step("[3/3] Verify rate + rate table version are stamped (per plan)") as s:
+        # Not in the deal API response — confirm with BE (stamped internally /
+        # different stage / unimplemented).
         rate = resp.data.get("rate") or resp.data.get("commissionRate")
-        rate_table_version = resp.data.get("rateTableVersion")
-        assert rate is not None and rate_table_version is not None, (
-            f"approved deal must stamp rate + rateTableVersion, got rate={rate!r} "
-            f"rateTableVersion={rate_table_version!r} — not present in the deal API response; "
-            "confirm with BE (stamped internally / different stage / unimplemented)"
+        s.check("rate", "<stamped>", rate, ok=rate is not None)
+        s.check(
+            "rateTableVersion",
+            "<stamped>",
+            resp.data.get("rateTableVersion"),
+            ok=resp.data.get("rateTableVersion") is not None,
         )
-        logger.info("CHECK rate → OK (rate={}, rateTableVersion={})", rate, rate_table_version)
 
     logger.info("RESULT: deal {} approved (reviewer stamped)", deal_id)
 
@@ -416,45 +434,42 @@ async def test_partner_api_deal_registration_pipeline_009(sa_deals_client, seede
         deal_id = flagged.deal_id
         logger.info("SETUP: deal {} is flagged (conflict)", deal_id)
 
-    async with async_step("[1/3] Resolve the conflict — decision + reasoning are stamped"):
+    async with async_step("[1/3] Resolve the conflict — decision + reasoning are stamped") as s:
         resp = await sa_deals_client.resolve_conflict(
             deal_id, decision=decision, reasoning=reasoning
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.data.get("conflictStatus") == decision, (
-            f"conflictStatus must become {decision!r}, got {resp.data.get('conflictStatus')!r}"
-        )
         res = resp.data.get("conflictResolution") or {}
-        assert res.get("decision") == decision, "stamped decision must match"
-        assert res.get("reasoning") == reasoning, "stamped reasoning must match"
-        assert res.get("resolvedBy") and res.get("resolvedAt"), (
-            "resolution must stamp resolvedBy/At"
-        )
-        logger.info(
-            "CHECK resolved → OK (decision='{}', reasoning stamped, resolver recorded)", decision
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("conflictStatus", decision, resp.data.get("conflictStatus"))
+        s.check("conflictResolution.decision", decision, res.get("decision"))
+        s.check("conflictResolution.reasoning", reasoning, res.get("reasoning"))
+        s.check(
+            "resolvedBy + resolvedAt",
+            "<both stamped>",
+            f"resolvedBy={res.get('resolvedBy')!r}, resolvedAt={res.get('resolvedAt')!r}",
+            ok=bool(res.get("resolvedBy") and res.get("resolvedAt")),
         )
 
-    async with async_step("[2/3] Immutability: a second resolve (different values) is rejected"):
+    async with async_step(
+        "[2/3] Immutability: a second resolve (different values) is rejected"
+    ) as s:
         r = await sa_deals_client.raw_resolve_conflict(
             deal_id,
             decision="resolved_against_partner",
             reasoning="QA-AUTO CHANGED",
             expected_status=None,
         )
-        assert 400 <= r.status_code < 500, f"re-resolve must be rejected, got {r.status_code}"
-        assert "flagged" in str(r.json().get("message") or "").lower(), (
-            "rejection should explain the deal is no longer in FLAGGED conflict state"
+        msg = str(r.json().get("message") or "")
+        s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+        s.check(
+            "message", "explains the deal is no longer FLAGGED", msg, ok="flagged" in msg.lower()
         )
-        logger.info("CHECK immutable → OK (re-resolve rejected {})", r.status_code)
 
-    async with async_step("[3/3] Re-read confirms decision + reasoning unchanged"):
+    async with async_step("[3/3] Re-read confirms decision + reasoning unchanged") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
         res2 = fetched.data.get("conflictResolution") or {}
-        assert res2.get("decision") == decision, (
-            "decision must stay the original after a rejected re-resolve"
-        )
-        assert res2.get("reasoning") == reasoning, "reasoning must stay the original (immutable)"
-        logger.info("CHECK persisted → OK (decision + reasoning still the original)")
+        s.check("decision after GET", decision, res2.get("decision"))
+        s.check("reasoning after GET", reasoning, res2.get("reasoning"))
 
     logger.info("RESULT: conflict resolved ({}) — decision + reasoning immutable", decision)
 
@@ -482,12 +497,13 @@ async def test_partner_api_deal_registration_pipeline_010(
         deal_id = (await sa_deals_client.register_deal(make_deal(pid, plan_id))).deal_id
         logger.info("SETUP: deal {} registered", deal_id)
 
-    async with async_step("[1/2] Approve the deal"):
+    async with async_step("[1/2] Approve the deal") as s:
         resp = await sa_deals_client.approve_deal(deal_id)
-        assert resp.data.get("status") == "approved", "deal must be approved"
-        logger.info("CHECK approved → OK (status='approved')")
+        s.check("status", "approved", resp.data.get("status"))
 
-    async with async_step("[2/2] Verify a 'deal approved' event is published to the audit log"):
+    async with async_step(
+        "[2/2] Verify a 'deal approved' event is published to the audit log"
+    ) as s:
         found = None
         for attempt in range(1, 4):
             logs = await sa_partners_client.list_audit_logs(limit=50)
@@ -505,13 +521,15 @@ async def test_partner_api_deal_registration_pipeline_010(
                 break
             logger.info("deal-approved event not visible yet (attempt {}/3), retrying…", attempt)
             await asyncio.sleep(1)
-        assert found, "no 'deal approved' event found in audit log for this deal"
-        after = found.get("after") or {}
-        assert after.get("status") == "approved", "event must record the approved transition"
-        logger.info(
-            "CHECK event → OK (action='{}', → approved). CRM owner/stage update is downstream.",
-            found.get("action"),
+        s.check(
+            "deal-approved audit event",
+            f"<published for deal {deal_id}>",
+            found.get("action") if found else "<not found after 3 attempts>",
+            ok=bool(found),
         )
+        assert found, "no 'deal approved' event found in audit log for this deal"
+        # CRM owner/stage update is downstream (CRM Integration TCs), out of scope here.
+        s.check("event.after.status", "approved", (found.get("after") or {}).get("status"))
 
     logger.info(
         "RESULT: deal {} approved-event published (CRM sync downstream, out of scope)", deal_id
@@ -545,36 +563,36 @@ async def test_partner_api_deal_registration_pipeline_013(sa_deals_client, seede
             "SETUP: deal A {} (first) + deal B {} (flagged)", deal_a.deal_id, deal_b.deal_id
         )
 
-    async with async_step("[1/3] Resolve the flagged deal FOR its partner (prospect confirmed)"):
+    async with async_step(
+        "[1/3] Resolve the flagged deal FOR its partner (prospect confirmed)"
+    ) as s:
         resp = await sa_deals_client.resolve_conflict(
             deal_b.deal_id,
             decision="resolved_for_partner",
             reasoning="Prospect confirmed this partner is the engaged reseller",
         )
-        cs = resp.data.get("conflictStatus")
-        assert cs == "resolved_for_partner", (
-            f"confirmed partner must win, got conflictStatus={cs!r}"
+        s.check("deal B conflictStatus", "resolved_for_partner", resp.data.get("conflictStatus"))
+        s.check(
+            "conflictResolution",
+            "<recorded (dict)>",
+            type(resp.data.get("conflictResolution")).__name__,
+            ok=isinstance(resp.data.get("conflictResolution"), dict),
         )
-        assert isinstance(cs, str), "conflictStatus must be a string"
-        assert isinstance(resp.data.get("conflictResolution"), dict), (
-            "conflictResolution must be recorded"
-        )
-        logger.info("CHECK winner → OK (deal B conflictStatus='resolved_for_partner')")
 
-    async with async_step("[2/3] The conflicting deal is auto-flipped to the loser"):
+    async with async_step("[2/3] The conflicting deal is auto-flipped to the loser") as s:
         loser = await sa_deals_client.get_deal(deal_a.deal_id)
-        assert loser.data.get("conflictStatus") == "resolved_against_partner", (
-            f"the other deal must lose, got {loser.data.get('conflictStatus')!r}"
+        s.check(
+            "deal A conflictStatus", "resolved_against_partner", loser.data.get("conflictStatus")
         )
-        logger.info("CHECK loser → OK (deal A conflictStatus='resolved_against_partner')")
 
-    async with async_step("[3/3] Verify both outcomes persisted via GET"):
+    async with async_step("[3/3] Verify both outcomes persisted via GET") as s:
         winner = await sa_deals_client.get_deal(deal_b.deal_id)
-        assert winner.data.get("conflictStatus") == "resolved_for_partner", "winner must persist"
-        assert winner.data.get("status") == "registered", "winner keeps status 'registered'"
-        logger.info(
-            "CHECK persisted → OK (winner resolved_for_partner, loser resolved_against_partner)"
+        s.check(
+            "winner conflictStatus after GET",
+            "resolved_for_partner",
+            winner.data.get("conflictStatus"),
         )
+        s.check("winner status", "registered", winner.data.get("status"))
 
     logger.info("RESULT: confirmed partner wins; conflicting deal flipped to loser")
 
@@ -631,14 +649,13 @@ async def test_partner_api_deal_registration_pipeline_021(sa_deals_client, seede
     ]
     gaps: list[str] = []
     for idx, (label, body, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject invalid register: {label}", soft=gaps):
+        async with async_step(
+            f"[{idx}/{len(cases)}] Reject invalid register: {label}", soft=gaps
+        ) as s:
             r = await sa_deals_client.raw_register_deal(body)
             msg = str(r.json().get("message") or "")
-            if 400 <= r.status_code < 500 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "deal-register negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all {} invalid register attempts rejected", len(cases))
@@ -679,20 +696,11 @@ async def test_partner_api_deal_registration_pipeline_028(sa_deals_client, seede
     for idx, (label, deal_id, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject approve: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_deals_client.raw_approve_deal(deal_id)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, (
         "deal-approve negative gaps:\n  - "
@@ -750,22 +758,13 @@ async def test_partner_api_deal_registration_pipeline_029(sa_deals_client, seede
     for idx, (label, target, decision, reasoning, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject resolve-conflict: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_deals_client.raw_resolve_conflict(
                 target, decision=decision, reasoning=reasoning
             )
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, (
         "resolve-conflict negative gaps:\n  - "
@@ -808,33 +807,35 @@ async def test_partner_api_deal_registration_pipeline_016(sa_deals_client, seede
 
     added_days = 30
     reasoning = "QA-AUTO manual protection extension"
-    async with async_step("[1/3] SA extends the protection window (+30 days)"):
+    async with async_step("[1/3] SA extends the protection window (+30 days)") as s:
         resp = await sa_deals_client.extend_protection(
             deal_id, added_days=added_days, reasoning=reasoning
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should confirm the extension"
-        logger.info("CHECK extended → OK (HTTP 201, message='{}')", resp.message)
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("message", "<confirms the extension>", resp.message, ok=bool(resp.message))
 
-    async with async_step("[2/3] Verify the window moved later by the requested days"):
+    async with async_step("[2/3] Verify the window moved later by the requested days") as s:
         new_exp = resp.data.get("protectionExpiresAt")
-        assert new_exp, "response must carry the new protectionExpiresAt"
-        assert _parse(new_exp) > _parse(old_exp), (
-            f"protection window must extend later: new {new_exp} must be > old {old_exp}"
-        )
+        s.check("protectionExpiresAt", "<returned>", new_exp, ok=bool(new_exp))
+        assert new_exp, "response must carry the new protectionExpiresAt"  # parsed below
         delta_days = (_parse(new_exp) - _parse(old_exp)).days
-        assert delta_days == added_days, (
-            f"window must extend by {added_days} days, got {delta_days} ({old_exp} → {new_exp})"
+        s.check(
+            "window moves later",
+            f"later than {old_exp}",
+            new_exp,
+            ok=_parse(new_exp) > _parse(old_exp),
         )
-        assert resp.data.get("status") == "registered", "deal must stay 'registered' after extend"
-        logger.info("CHECK window → OK (+{} days: {} → {})", delta_days, old_exp, new_exp)
+        s.check("days added", added_days, delta_days)
+        s.check("status", "registered", resp.data.get("status"))
 
-    async with async_step("[3/3] Verify the new window persists (GET by id)"):
+    async with async_step("[3/3] Verify the new window persists (GET by id)") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert _parse(fetched.data.get("protectionExpiresAt")) == _parse(new_exp), (
-            "persisted protectionExpiresAt must match the extended value"
+        s.check(
+            "protectionExpiresAt after GET",
+            new_exp,
+            fetched.data.get("protectionExpiresAt"),
+            ok=_parse(fetched.data.get("protectionExpiresAt")) == _parse(new_exp),
         )
-        logger.info("CHECK persisted → OK (GET returns the extended window)")
 
     logger.info("RESULT: deal {} protection extended by {} days", deal_id, added_days)
 
@@ -903,20 +904,11 @@ async def test_partner_api_deal_registration_pipeline_030(sa_deals_client):
     for idx, (label, did, kwargs, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject extend-protection: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_deals_client.raw_extend_protection(did, expected_status=None, **kwargs)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, (
         "extend-protection negative gaps:\n  - "
@@ -953,35 +945,41 @@ async def test_partner_api_deal_registration_pipeline_033(sa_deals_client, seede
         assert exp0, "precondition: registered deal must have a protection window"
         logger.info("SETUP: deal {} protectionExpiresAt={}", deal_id, exp0)
 
-    async with async_step("[1/3] First extend (+30 days)"):
+    async with async_step("[1/3] First extend (+30 days)") as s:
         r1 = await sa_deals_client.extend_protection(
             deal_id, added_days=added_days, reasoning="QA-AUTO extend #1"
         )
         exp1 = r1.data.get("protectionExpiresAt")
-        assert _parse(exp1) == _parse(exp0) + timedelta(days=added_days), (
-            f"first extend must add {added_days}d: {exp0} → {exp1}"
+        s.check(
+            "protectionExpiresAt",
+            f"{exp0} +{added_days}d",
+            exp1,
+            ok=_parse(exp1) == _parse(exp0) + timedelta(days=added_days),
         )
-        logger.info("CHECK extend#1 → OK ({} → {})", exp0, exp1)
 
-    async with async_step("[2/3] Second extend (+30 days) — repeat behaviour"):
+    async with async_step("[2/3] Second extend (+30 days) — repeat behaviour") as s:
         r2 = await sa_deals_client.extend_protection(
             deal_id, added_days=added_days, reasoning="QA-AUTO extend #2"
         )
-        assert r2.status_code == 200, f"second extend must succeed, got {r2.status_code}"
         exp2 = r2.data.get("protectionExpiresAt")
-        assert _parse(exp2) == _parse(exp1) + timedelta(days=added_days), (
-            "repeat extend must be ADDITIVE (stack from the current expiry): "
-            f"{exp1} +{added_days}d expected, got {exp2}"
+        s.check("body statusCode", 200, r2.status_code)
+        s.check(
+            "protectionExpiresAt (additive, stacks from current expiry)",
+            f"{exp1} +{added_days}d",
+            exp2,
+            ok=_parse(exp2) == _parse(exp1) + timedelta(days=added_days),
         )
-        assert r2.data.get("status") == "registered", "deal must stay 'registered'"
-        logger.info("CHECK extend#2 → OK additive ({} → {})", exp1, exp2)
+        s.check("status", "registered", r2.data.get("status"))
 
-    async with async_step("[3/3] Total window == exp0 + 2*N persists (GET by id)"):
+    async with async_step("[3/3] Total window == exp0 + 2*N persists (GET by id)") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert _parse(fetched.data.get("protectionExpiresAt")) == _parse(exp0) + timedelta(
-            days=2 * added_days
-        ), "persisted window must equal original + 2×addedDays (additive)"
-        logger.info("CHECK persisted → OK (total +{} days)", 2 * added_days)
+        s.check(
+            "protectionExpiresAt after GET",
+            f"{exp0} +{2 * added_days}d (original + 2x addedDays)",
+            fetched.data.get("protectionExpiresAt"),
+            ok=_parse(fetched.data.get("protectionExpiresAt"))
+            == _parse(exp0) + timedelta(days=2 * added_days),
+        )
 
     logger.info("RESULT: extend-protection repeat is additive (not idempotent no-op, not capped)")
 
@@ -1002,17 +1000,14 @@ async def test_partner_api_deal_registration_pipeline_020(sa_deals_client, seede
         deal_id = deal.deal_id
         logger.info("SETUP: deal {} registered", deal_id)
 
-    async with async_step("[1/2] GET the deal by id"):
+    async with async_step("[1/2] GET the deal by id") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.status_code == 200, (
-            f"expected body statusCode 200, got {fetched.status_code}"
-        )
-        assert fetched.deal_id == deal_id, "GET by id must return the same deal"
-        logger.info("CHECK by-id → OK (id matches)")
+        s.check("body statusCode", 200, fetched.status_code)
+        s.check("_id", deal_id, fetched.deal_id)
 
-    async with async_step("[2/2] Full record: required fields + status"):
+    async with async_step("[2/2] Full record: required fields + status") as s:
         d = fetched.data
-        for f in (
+        required = (
             "partnerId",
             "dealType",
             "prospectName",
@@ -1021,15 +1016,21 @@ async def test_partner_api_deal_registration_pipeline_020(sa_deals_client, seede
             "status",
             "protectionExpiresAt",
             "conflictStatus",
-        ):
-            assert d.get(f) is not None, f"deal record must include {f}"
-        assert d.get("status") == "registered", (
-            f"deal must be 'registered', got {d.get('status')!r}"
         )
-        leaked = [k for k in d if any(s in k.lower() for s in ("password", "token", "secret"))]
-        assert not leaked, f"deal record must not leak sensitive fields, found {leaked}"
-        logger.info(
-            "CHECK record → OK (status='registered', full fields present, no secret leaked)"
+        missing = [f for f in required if d.get(f) is None]
+        s.check(
+            f"{len(required)} required fields",
+            "<all present>",
+            f"missing: {missing}" if missing else "<all present>",
+            ok=not missing,
+        )
+        s.check("status", "registered", d.get("status"))
+        leaked = [k for k in d if any(w in k.lower() for w in ("password", "token", "secret"))]
+        s.check(
+            "sensitive fields",
+            "<none leaked>",
+            leaked or "<none leaked>",
+            ok=not leaked,
         )
 
     logger.info("RESULT: deal {} retrieved by id (full record)", deal_id)
@@ -1059,20 +1060,11 @@ async def test_partner_api_deal_registration_pipeline_031(sa_deals_client):
     for idx, (label, did, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject get deal: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_deals_client.get_deal(did, expected_status=None)
             msg = str(r.message or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
     assert not gaps, (
         "get-deal negative gaps:\n  - "
         + "\n  - ".join(gaps)
@@ -1098,20 +1090,27 @@ async def test_partner_api_deal_registration_pipeline_019(sa_deals_client, seede
         await sa_deals_client.approve_deal(deal_id)
         logger.info("SETUP: deal {} approved", deal_id)
 
-    async with async_step("[1/2] Mark the deal as lost"):
+    async with async_step("[1/2] Mark the deal as lost") as s:
         resp = await sa_deals_client.lose_deal(
             deal_id, notes="QA-AUTO lost — prospect chose a competitor"
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.data.get("status") == "lost", (
-            f"deal must become 'lost', got {resp.data.get('status')!r}"
-        )
-        logger.info("CHECK lost → OK (status='lost')")
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("status", "lost", resp.data.get("status"))
 
-    async with async_step("[2/2] The lost status persists (GET by id)"):
-        fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.data.get("status") == "lost", "fetched deal must stay 'lost'"
-        logger.info("CHECK persisted → OK (GET returns status='lost')")
+    async with async_step("[2/2] The lost status persists (GET by id)") as s:
+        # The lose response already reads 'lost' while the write lands ~1 s later
+        # (run_20261027_000201: GET at +0.3 s read 'approved', closedAt stamped at +0.95 s),
+        # so the read-back polls instead of trusting the first GET. Accepted as eventual
+        # consistency (QA decision 2026-10-27), not filed as a bug.
+        for attempt in range(1, 6):
+            fetched = await sa_deals_client.get_deal(deal_id)
+            if fetched.data.get("status") == "lost":
+                break
+            logger.info(
+                "status still {!r} (attempt {}/5), retrying…", fetched.data.get("status"), attempt
+            )
+            await asyncio.sleep(1)
+        s.check("status after GET", "lost", fetched.data.get("status"))
 
     logger.info("RESULT: deal {} marked lost", deal_id)
 
@@ -1149,20 +1148,11 @@ async def test_partner_api_deal_registration_pipeline_032(sa_deals_client, seede
     for idx, (label, target, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject lose: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_deals_client.raw_lose_deal(target, notes="QA", expected_status=None)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
     assert not gaps, (
         "lose-deal negative gaps:\n  - "
         + "\n  - ".join(gaps)
@@ -1186,20 +1176,16 @@ async def test_partner_api_deal_approval_queue_001(sa_deals_client, seeded_partn
         deal_id = (await sa_deals_client.register_deal(make_deal(pid, plan_id))).deal_id
         logger.info("SETUP: deal {} registered", deal_id)
 
-    async with async_step("[1/2] Reject the deal with a reason"):
+    async with async_step("[1/2] Reject the deal with a reason") as s:
         resp = await sa_deals_client.reject_deal(
             deal_id, review_notes="QA-AUTO reject — duplicate prospect"
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.data.get("status") == "rejected", (
-            f"deal must become 'rejected', got {resp.data.get('status')!r}"
-        )
-        logger.info("CHECK rejected → OK (status='rejected')")
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("status", "rejected", resp.data.get("status"))
 
-    async with async_step("[2/2] The rejection persists (GET by id)"):
+    async with async_step("[2/2] The rejection persists (GET by id)") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.data.get("status") == "rejected", "fetched deal must stay 'rejected'"
-        logger.info("CHECK persisted → OK (GET returns status='rejected')")
+        s.check("status after GET", "rejected", fetched.data.get("status"))
 
     logger.info("RESULT: deal {} rejected", deal_id)
 
@@ -1238,22 +1224,13 @@ async def test_partner_api_deal_approval_queue_011(sa_deals_client, seeded_partn
     for idx, (label, target, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject reject: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_deals_client.raw_reject_deal(
                 target, review_notes="QA", expected_status=None
             )
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
     assert not gaps, (
         "reject-deal negative gaps:\n  - "
         + "\n  - ".join(gaps)
@@ -1286,7 +1263,11 @@ async def test_partner_api_deal_registration_pipeline_018(
         deal_id = deal.deal_id
         approved = await sa_deals_client.approve_deal(deal_id, plan_id=plan_id)
         assert approved.data.get("status") == "approved", "precondition: deal must be approved"
-        win_intake = make_win_intake(plan_id, tenant_domain=reg_payload["tenantDomain"])
+        win_intake = make_win_intake(
+            plan_id,
+            tenant_domain=reg_payload["tenantDomain"],
+            industry_id=await sa_deals_client.pick_industry_id(),
+        )
         logger.info(
             "SETUP: deal {} approved; winning with actualAcvCents={}",
             deal_id,
@@ -1295,35 +1276,32 @@ async def test_partner_api_deal_registration_pipeline_018(
 
     async with async_step(
         "[1/4] Mark the approved deal as won (capture tenant-provisioning intake)"
-    ):
+    ) as s:
         resp = await sa_deals_client.win_deal(deal_id, win_intake=win_intake)
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.data.get("status") == "won", (
-            f"deal must become 'won', got {resp.data.get('status')!r}"
-        )
-        assert resp.message, "`message` should confirm the win"
-        logger.info("CHECK won → OK (HTTP 201, status='won', message='{}')", resp.message)
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("status", "won", resp.data.get("status"))
+        s.check("message", "<confirms the win>", resp.message, ok=bool(resp.message))
 
-    async with async_step("[2/4] Won deal stores actualAcvCents + the submitted intake fields"):
-        d = resp.data
-        assert d.get("actualAcvCents") == win_intake["actualAcvCents"], (
-            f"actualAcvCents must be stored, got {d.get('actualAcvCents')!r}"
-        )
-        for field in (
-            "companyWebsite",
-            "industry",
-            "adminFirstName",
-            "adminLastName",
-            "tenantDomain",
-        ):
-            assert d.get(field) == win_intake[field], (
-                f"stored {field}={d.get(field)!r} must match sent {win_intake[field]!r}"
-            )
-        logger.info(
-            "CHECK intake → OK (actualAcvCents + companyWebsite/industry/admin*/tenantDomain stored)"
+    async with async_step(
+        "[2/4] Won deal stores actualAcvCents + the submitted intake fields"
+    ) as s:
+        s.check("actualAcvCents", win_intake["actualAcvCents"], resp.data.get("actualAcvCents"))
+        s.check_echo(
+            win_intake,
+            resp.data,
+            (
+                "companyWebsite",
+                "industry",
+                "adminFirstName",
+                "adminLastName",
+                "tenantDomain",
+            ),
+            label="5 intake fields",
         )
 
-    async with async_step("[3/4] A 'partner.deal.won' audit event is emitted (approved → won)"):
+    async with async_step(
+        "[3/4] A 'partner.deal.won' audit event is emitted (approved → won)"
+    ) as s:
         found = None
         for attempt in range(1, 4):
             logs = await sa_partners_client.list_audit_logs(limit=50)
@@ -1341,22 +1319,24 @@ async def test_partner_api_deal_registration_pipeline_018(
                 break
             logger.info("deal-won event not visible yet (attempt {}/3), retrying…", attempt)
             await asyncio.sleep(1)
+        # Tenant provisioning + commission are downstream (async), out of scope here.
+        s.check(
+            "partner.deal.won audit event",
+            f"<published for deal {deal_id}>",
+            found.get("action") if found else "<not found after 3 attempts>",
+            ok=bool(found),
+        )
         assert found, "no 'partner.deal.won' event found in the audit log for this deal"
-        assert (found.get("after") or {}).get("status") == "won", (
-            "the won event must record the → won transition"
-        )
-        logger.info(
-            "CHECK event → OK (action='{}', → won). Tenant provisioning + commission are downstream (async).",
-            found.get("action"),
-        )
+        s.check("event.after.status", "won", (found.get("after") or {}).get("status"))
 
-    async with async_step("[4/4] Verify the won status persists (GET by id)"):
+    async with async_step("[4/4] Verify the won status persists (GET by id)") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.data.get("status") == "won", "fetched deal must stay 'won'"
-        assert fetched.data.get("actualAcvCents") == win_intake["actualAcvCents"], (
-            "persisted actualAcvCents must match"
+        s.check("status after GET", "won", fetched.data.get("status"))
+        s.check(
+            "actualAcvCents after GET",
+            win_intake["actualAcvCents"],
+            fetched.data.get("actualAcvCents"),
         )
-        logger.info("CHECK persisted → OK (GET returns status='won', actualAcvCents stored)")
 
     logger.info(
         "RESULT: deal {} won (actualAcvCents stored, won-event emitted; provisioning/commission downstream)",
@@ -1392,7 +1372,9 @@ async def test_partner_api_deal_registration_pipeline_034(sa_deals_client, seede
         plan_id = await sa_deals_client.pick_billing_plan_id()
         full = {
             "companyWebsite": "https://qa-auto.example.com",
-            "industry": "Technology",
+            # Catalog id, not a label — a bogus value here would make every "missing field"
+            # case fail for the wrong reason.
+            "industry": await sa_deals_client.pick_industry_id(),
             "adminFirstName": "QA",
             "adminLastName": "Auto",
             "actualAcvCents": 100_000,
@@ -1419,66 +1401,60 @@ async def test_partner_api_deal_registration_pipeline_034(sa_deals_client, seede
     ):
         async with async_step(
             f"[{idx}/8] Win with missing {field} → expect 400 (required)", soft=gaps
-        ):
+        ) as s:
             did = await _approved_deal()
             r = await sa_deals_client.raw_win_deal(
                 did, win_intake=without(field), expected_status=None
             )
-            if 400 <= r.status_code < 500:
-                logger.info("CHECK missing {} → OK (rejected {})", field, r.status_code)
-            else:
-                gaps.append(
-                    f"missing {field}: expected 400, got {r.status_code} "
-                    "(BE accepted a win without a required field)"
-                )
-                logger.error(
-                    "CHECK missing {} → FAIL (got {}, required not enforced)", field, r.status_code
-                )
+            s.check(
+                f"HTTP status (missing {field})",
+                "4xx (required field enforced)",
+                r.status_code,
+                ok=400 <= r.status_code < 500,
+            )
 
     async with async_step(
         "[5/8] Win a non-approved (registered) deal → 400 illegal transition", soft=gaps
-    ):
+    ) as s:
         did_reg = (
             await sa_deals_client.register_deal(make_deal(pid, plan_id, dealType="referral"))
         ).deal_id
         r = await sa_deals_client.raw_win_deal(did_reg, win_intake=full, expected_status=None)
         msg = str(r.json().get("message") or "")
-        if r.status_code == 400 and "cannot transition" in msg.lower():
-            logger.info("CHECK non-approved → OK (400 'cannot transition')")
-        else:
-            gaps.append(f"non-approved: status={r.status_code}, msg={msg!r}")
-            logger.error("CHECK non-approved → FAIL (status={}, msg={!r})", r.status_code, msg)
+        s.check("HTTP status", 400, r.status_code)
+        s.check(
+            "message",
+            "contains 'cannot transition'",
+            msg,
+            ok="cannot transition" in msg.lower(),
+        )
 
-    async with async_step("[6/8] Win a ghost deal id → 404 not found", soft=gaps):
+    async with async_step("[6/8] Win a ghost deal id → 404 not found", soft=gaps) as s:
         r = await sa_deals_client.raw_win_deal(_GHOST_ID, win_intake=full, expected_status=None)
         msg = str(r.json().get("message") or "")
-        if r.status_code == 404 and "not found" in msg.lower():
-            logger.info("CHECK ghost id → OK (404 'not found')")
-        else:
-            gaps.append(f"ghost id: expected 404, got {r.status_code}, msg={msg!r}")
-            logger.error("CHECK ghost id → FAIL (status={}, msg={!r})", r.status_code, msg)
+        s.check("HTTP status", 404, r.status_code)
+        s.check("message", "contains 'not found'", msg, ok="not found" in msg.lower())
 
-    async with async_step("[7/8] Win a malformed deal id → 400 invalid id", soft=gaps):
+    async with async_step("[7/8] Win a malformed deal id → 400 invalid id", soft=gaps) as s:
         r = await sa_deals_client.raw_win_deal("not-an-id", win_intake=full, expected_status=None)
         msg = str(r.json().get("message") or "")
-        if r.status_code == 400 and "invalid id" in msg.lower():
-            logger.info("CHECK malformed id → OK (400 'invalid id')")
-        else:
-            gaps.append(f"malformed id: status={r.status_code}, msg={msg!r}")
-            logger.error("CHECK malformed id → FAIL (status={}, msg={!r})", r.status_code, msg)
+        s.check("HTTP status", 400, r.status_code)
+        s.check("message", "contains 'invalid id'", msg, ok="invalid id" in msg.lower())
 
     async with async_step(
         "[8/8] Re-win an already-won deal → 400 illegal transition (repeat rejected)", soft=gaps
-    ):
+    ) as s:
         did_won = await _approved_deal()
         await sa_deals_client.win_deal(did_won, win_intake=full)
         r = await sa_deals_client.raw_win_deal(did_won, win_intake=full, expected_status=None)
         msg = str(r.json().get("message") or "")
-        if r.status_code == 400 and "cannot transition" in msg.lower():
-            logger.info("CHECK already-won → OK (400 'cannot transition from won to won')")
-        else:
-            gaps.append(f"already-won: status={r.status_code}, msg={msg!r}")
-            logger.error("CHECK already-won → FAIL (status={}, msg={!r})", r.status_code, msg)
+        s.check("HTTP status", 400, r.status_code)
+        s.check(
+            "message",
+            "contains 'cannot transition'",
+            msg,
+            ok="cannot transition" in msg.lower(),
+        )
 
     assert not gaps, (
         "win negative gaps:\n  - "
@@ -1486,3 +1462,287 @@ async def test_partner_api_deal_registration_pipeline_034(sa_deals_client, seede
         + "\n(WinDealDto required fields are not enforced by the BE — confirm with BE)"
     )
     logger.info("RESULT: all win invalid/illegal-state attempts rejected")
+
+
+# ── Deal currency (PR #148, live on staging 2026-10-15) ──────────────────────────────
+# Until PR #148 the BE accepted `currency` and threw it away, so every amount was read as
+# US dollars — a VND 2.4bn deal counted as $2.4bn and pushed the partner to the top tier.
+# The code is now STORED on the deal. Measured on staging: "USD"/"vnd"/" usd " are trimmed
+# and upper-cased; a code that is not exactly three letters is DROPPED SILENTLY (201, and
+# the key is absent — not null); an empty string is the one value refused with 400.
+# Contract change deployed 2026-10-20 (11:24-16:02): with a catalog plan (`planId`) the PLAN
+# decides the deal currency and a client-sent `currency` is REFUSED 400 "An existing plan
+# already sets the billing cycle and currency" — it used to be silently ignored. `currency`
+# is now only accepted on a CUSTOM plan (`isCustomPlan: true`), so that is where the
+# validation of the code itself (_039) has to be measured.
+_CURRENCY_POOL = ("USD", "VND", "INR")
+_PLAN_OWNS_CURRENCY = "existing plan already sets the billing cycle and currency"
+_CURRENCY_MALFORMED = ("US", "usd1", "$", "U$D", "USDD")
+# Three letters, but no such currency. `CreateDealDto` documents the field as "Currency of
+# the deal (ISO 4217)", so the shape check alone is not the contract.
+_CURRENCY_NOT_ISO = ("ABC", "XYZ", "QQQ")
+
+
+@pytest.mark.api
+@pytest.mark.regression
+# NOT be_gap: BUG-API-051 (the client's currency stored instead of the plan's) is CLOSED —
+# since 2026-10-20 the catalog plan decides the deal currency and a client-sent one is refused.
+async def test_partner_api_deal_registration_pipeline_038(
+    sa_deals_client, seeded_partner, created_resources
+):
+    """PARTNER_API_DEAL_REGISTRATION_PIPELINE_038: the deal is stored in its plan's currency.
+
+    The point of PR #148. Before it, `currency` was accepted and discarded, so every
+    `estimatedAcvCents` was read as US dollars. BUG-API-051 then found the opposite: the
+    client's currency was stored instead of the plan's. Since 2026-10-20 the PLAN decides —
+    a catalog-plan deal is registered with no `currency` at all and takes the plan's, and a
+    `currency` sent alongside a `planId` is refused outright, whether it matches the plan or
+    not, so the client can no longer override the plan either way. Checked on the create
+    response, by id and in the list, because a value that is correct on create but wrong on
+    read is just as broken for the UI. All cases run and failures are collected.
+    """
+    gaps: list[str] = []
+
+    async with async_step("[1/5] Setup: an active partner + a published plan + its currency"):
+        partner = await seeded_partner(approve=True)
+        pid = partner.partner_id
+        plan_id = await sa_deals_client.pick_billing_plan_id()
+        plan_currency = await sa_deals_client.get_plan_currency(plan_id)
+        attempts = (plan_currency, f" {plan_currency.lower()} ") + tuple(
+            c for c in _CURRENCY_POOL if c != plan_currency
+        )
+        logger.info("SETUP: partner={} plan={} currency={}", pid, plan_id, plan_currency)
+
+    created: list[str] = []  # deal ids — every one expects plan_currency
+
+    async with async_step(
+        "[2/5] A deal on a catalog plan is stored in the PLAN's currency", soft=gaps
+    ) as s:
+        deal = (await sa_deals_client.register_deal(make_deal(pid, plan_id))).data
+        deal_id = deal.get("_id")
+        created_resources.add(lambda: sa_deals_client.raw_update_deal(deal_id, {"status": "lost"}))
+        created.append(deal_id)
+        # The catalog plan must decide the deal currency (BUG-API-051).
+        s.check("currency (no currency sent)", plan_currency, deal.get("currency"))
+
+    async with async_step(
+        "[3/5] A currency sent with a catalog plan is refused, matching or not", soft=gaps
+    ) as s:
+        for sent in attempts:
+            resp = await sa_deals_client.raw_register_deal(
+                make_deal(pid, plan_id, currency=sent), expected_status=None
+            )
+            if resp.status_code < 300:
+                data = (resp.json() or {}).get("data") or {}
+                if data.get("_id"):
+                    created_resources.add(
+                        lambda d=data["_id"]: sa_deals_client.raw_update_deal(d, {"status": "lost"})
+                    )
+            s.check(
+                f"currency={sent!r} with a catalog plan priced in {plan_currency!r}",
+                f"400 '{_PLAN_OWNS_CURRENCY}'",
+                f"{resp.status_code} {resp.text[:90]}",
+                ok=resp.status_code == 400 and _PLAN_OWNS_CURRENCY in resp.text,
+            )
+
+    async with async_step(
+        "[4/5] The same code is there when the deal is read back", soft=gaps
+    ) as s:
+        for deal_id in created:
+            read = (await sa_deals_client.get_deal(deal_id)).data
+            s.check(f"GET deal {deal_id} currency", plan_currency, read.get("currency"))
+
+    async with async_step("[5/5] The list surface carries it too", soft=gaps) as s:
+        rows = (await sa_deals_client.list_deals(params={"partnerId": pid, "limit": 50})).json()
+        by_id = {str(r.get("_id")): r for r in (rows.get("data") or [])}
+        for deal_id in created:
+            row = by_id.get(str(deal_id))
+            s.check(
+                f"deal {deal_id} in the deal list",
+                "<present>",
+                "<present>" if row is not None else "<missing (readable by id)>",
+                ok=row is not None,
+            )
+            if row is not None:
+                s.check(f"list deal {deal_id} currency", plan_currency, row.get("currency"))
+
+    assert not gaps, "Deal currency vs plan currency gaps:\n  - " + "\n  - ".join(gaps)
+    logger.info("RESULT: every deal is stored in its plan's currency, whatever the client sent")
+
+
+@pytest.mark.api
+@pytest.mark.regression
+async def test_partner_api_deal_registration_pipeline_039(
+    sa_deals_client, seeded_partner, created_resources
+):
+    """PARTNER_API_DEAL_REGISTRATION_PIPELINE_039: an invalid currency is dropped silently - 201 with no code.
+
+    Negative counterpart of _038, now the regression guard for two fixed defects. Measured
+    on a CUSTOM plan: since 2026-10-20 that is the only path that still accepts a
+    `currency` at all - on a catalog plan every code is refused because the plan owns the
+    currency, which would make this TC pass for the wrong reason.
+
+    A code that is not exactly three letters used to be dropped silently - 201 and a deal
+    with NO currency (BUG-API-048). A code that IS three letters used to be taken at face
+    value, so `ABC` became a currency (BUG-API-049) although `CreateDealDto` documents ISO
+    4217. Both are fixed (PR #205, verified 2026-11-02): each is refused 400 "currency must
+    be a valid ISO 4217 currency code".
+
+    Two facts here ARE correct and are asserted as such: the key is ABSENT rather than null
+    (so the UI can tell "unknown" from "none"), and an empty string is properly refused 400.
+    All cases run and failures are collected.
+    """
+    gaps: list[str] = []
+
+    async with async_step("[1/5] Setup: an active partner + a plan module (custom plan)"):
+        partner = await seeded_partner(approve=True)
+        pid = partner.partner_id
+        # `currency` is only accepted on a CUSTOM plan since 2026-10-20 - on a catalog
+        # plan every value is refused for a different reason, which would hide 048/049.
+        module = await sa_deals_client.pick_plan_module()
+        logger.info("SETUP: partner={} module={}", pid, module["name"])
+
+    async with async_step("[2/5] A malformed code must not be accepted", soft=gaps) as s:
+        # A malformed code dropped silently leaves the amount with no unit to render
+        # against (BE guide §4.1 says the BE may return 400 for these later).
+        for value in _CURRENCY_MALFORMED:
+            resp = await sa_deals_client.raw_register_deal(
+                make_custom_plan_deal(pid, module, currency=value), expected_status=None
+            )
+            data = (resp.json() or {}).get("data") or {} if resp.status_code < 300 else {}
+            if data.get("_id"):
+                created_resources.add(
+                    lambda d=data["_id"]: sa_deals_client.raw_update_deal(d, {"status": "lost"})
+                )
+            s.check(
+                f"currency={value!r} (malformed)",
+                "400 (refused)",
+                f"{resp.status_code}"
+                + (f", stored currency={data.get('currency')!r}" if data else ""),
+                ok=resp.status_code == 400,
+            )
+
+    async with async_step("[3/5] Three letters is not the same as a real currency", soft=gaps) as s:
+        # The shape check (exactly three letters) is not the documented contract — the DTO
+        # calls the field ISO 4217. Without a real lookup, XYZ and QQQ become currencies and
+        # every downstream total silently carries a unit nobody can convert or format.
+        for value in _CURRENCY_NOT_ISO:
+            resp = await sa_deals_client.raw_register_deal(
+                make_custom_plan_deal(pid, module, currency=value), expected_status=None
+            )
+            data = (resp.json() or {}).get("data") or {} if resp.status_code < 300 else {}
+            if data.get("_id"):
+                created_resources.add(
+                    lambda d=data["_id"]: sa_deals_client.raw_update_deal(d, {"status": "lost"})
+                )
+            s.check(
+                f"currency={value!r} (three letters, not ISO 4217)",
+                "400 (refused)",
+                f"{resp.status_code}"
+                + (f", stored currency={data.get('currency')!r}" if data else ""),
+                ok=resp.status_code == 400,
+            )
+
+    async with async_step("[4/5] When dropped, the key is ABSENT, never null") as s:
+        resp = await sa_deals_client.raw_register_deal(
+            make_custom_plan_deal(pid, module, currency="US"), expected_status=None
+        )
+        if resp.status_code < 300:
+            data = (resp.json() or {}).get("data") or {}
+            deal_id = data.get("_id")
+            if deal_id:
+                created_resources.add(
+                    lambda d=deal_id: sa_deals_client.raw_update_deal(d, {"status": "lost"})
+                )
+            # Absent, not null: a null would be formatted as a currency by anything
+            # doing a simple truthiness check, so the UI cannot tell "unknown" apart.
+            s.check(
+                "currency key when dropped",
+                "<absent from the record>",
+                f"currency={data.get('currency')!r}" if "currency" in data else "<absent>",
+                ok="currency" not in data,
+            )
+        else:
+            logger.info(
+                "the BE now refuses 'US' ({}) — the drop path no longer exists", resp.status_code
+            )
+
+    async with async_step("[5/5] An empty currency is refused outright") as s:
+        resp = await sa_deals_client.raw_register_deal(
+            make_custom_plan_deal(pid, module, currency=""), expected_status=None
+        )
+        # `currency` is a required field of CreateDealDto.
+        s.check("HTTP status (currency='')", 400, resp.status_code)
+
+    assert not gaps, "Deal currency validation gaps:\n  - " + "\n  - ".join(gaps)
+    logger.info("RESULT: every malformed currency code is refused rather than silently dropped")
+
+
+@pytest.mark.api
+@pytest.mark.regression
+async def test_partner_api_deal_registration_pipeline_040(
+    sa_deals_client, seeded_partner, created_resources
+):
+    """PARTNER_API_DEAL_REGISTRATION_PIPELINE_040: the deal currency is immutable after registration.
+
+    The currency decides what every amount on the deal MEANS, so letting it change later
+    would silently re-denominate a signed contract — the same ₫/$ confusion PR #148 set out
+    to end. `UpdateDealDto` therefore has no `currency` field at all: a body carrying only
+    that is refused "No editable fields provided", and the stored code must be untouched
+    afterwards. Proving the value did not move matters more than the status code: a request
+    can be refused and still have written something.
+    """
+    gaps: list[str] = []
+
+    async with async_step("[1/4] Setup: a deal registered in its plan's currency"):
+        partner = await seeded_partner(approve=True)
+        pid = partner.partner_id
+        plan_id = await sa_deals_client.pick_billing_plan_id()
+        stored = await sa_deals_client.get_plan_currency(plan_id)
+        other = next(c for c in _CURRENCY_POOL if c != stored)
+        # No `currency` in the payload: the catalog plan decides it (2026-10-20 contract).
+        deal = (await sa_deals_client.register_deal(make_deal(pid, plan_id))).data
+        deal_id = deal["_id"]
+        created_resources.add(lambda: sa_deals_client.raw_update_deal(deal_id, {"status": "lost"}))
+        assert deal.get("currency") == stored, (
+            f"setup stored {deal.get('currency')!r}, not {stored}"
+        )
+        logger.info("SETUP: deal={} currency={} (PATCH will try {})", deal_id, stored, other)
+
+    async with async_step("[2/4] A body of only `currency` is refused", soft=gaps) as s:
+        # The currency is documented as immutable after registration.
+        for value in (other, other.lower()):
+            resp = await sa_deals_client.raw_update_deal(
+                deal_id, {"currency": value}, expected_status=None
+            )
+            s.check(
+                f"PATCH currency={value!r}",
+                "4xx (refused)",
+                resp.status_code,
+                ok=300 <= resp.status_code < 500,
+            )
+
+    async with async_step("[3/4] The stored currency is unchanged") as s:
+        read = (await sa_deals_client.get_deal(deal_id)).data
+        # Rejected request but a moved value would re-denominate the contract.
+        s.check("stored currency after the refused PATCH", stored, read.get("currency"))
+
+    async with async_step(
+        "[4/4] Currency does not ride along with an editable field", soft=gaps
+    ) as s:
+        # A PATCH that IS valid must not smuggle the currency through alongside it —
+        # the unrecognised field must be stripped, not applied.
+        resp = await sa_deals_client.raw_update_deal(
+            deal_id,
+            {"notes": "QA-AUTO immutability probe", "currency": other},
+            expected_status=None,
+        )
+        after = (await sa_deals_client.get_deal(deal_id)).data
+        s.check(
+            f"stored currency after a mixed PATCH (HTTP {resp.status_code})",
+            stored,
+            after.get("currency"),
+        )
+
+    assert not gaps, "Deal currency immutability gaps:\n  - " + "\n  - ".join(gaps)
+    logger.info("RESULT: the deal currency cannot be changed after registration")

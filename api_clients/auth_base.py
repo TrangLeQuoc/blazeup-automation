@@ -109,21 +109,23 @@ class BaseAuthClient(BaseClient):
         if not totp_secret:
             raise ValueError(
                 f"{type(self).__name__}: login requires 2FA (TOTP) but no totp_secret was "
-                "provided. Set PARTNER_TOTP_SECRET in config/<domain>/.env."
+                "provided. Set PARTNER_CHANNEL_TOTP_SECRET in config/<domain>/.env."
             )
         if not self.MFA_VERIFY_PATH:
             raise NotImplementedError(
                 f"{type(self).__name__} must set MFA_VERIFY_PATH to complete a 2FA login"
             )
         try:
-            import pyotp
+            from utils.totp import fresh_totp, used_windows
         except ImportError as exc:
             raise RuntimeError(
                 "This account requires 2FA (TOTP) but the 'pyotp' package is not installed. "
                 "Install dependencies with `pip install -r requirements.txt` (or `pip install pyotp`)."
             ) from exc
 
-        code = pyotp.TOTP(totp_secret.replace(" ", "")).now()
+        # The portal accepts a code once: skip a window this process already spent on the
+        # same account, over the API or the UI (shared registry in utils.totp).
+        code = await fresh_totp(totp_secret, used_windows(totp_secret))
         return await self.post(
             self.MFA_VERIFY_PATH,
             json={"challengeToken": challenge_token, "code": code},

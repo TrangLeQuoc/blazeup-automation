@@ -52,7 +52,7 @@ def _envelope(resp) -> dict:
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_commissions_payouts_020(sa_partners_client, settings, created_resources):
+async def test_partner_api_commissions_payouts_020(referral_portal):
     """PARTNER_API_COMMISSIONS_PAYOUTS_020: partner reads own commission ledger - scoped, consistent.
 
     GET /portal/commissions. An empty ledger is the correct answer for every partner on staging
@@ -65,107 +65,189 @@ async def test_partner_api_commissions_payouts_020(sa_partners_client, settings,
 
     Precondition: an ACTIVE partner with a portal session.
     """
-    async with async_step("[1/5] Setup: mint an active partner + portal session"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/5] Setup: the fixed Referral partner's portal session"):
+        portal, partner_id, _uid = referral_portal
         logger.info("SETUP: partner={}", partner_id)
 
-    async with async_step("[2/5] GET the ledger → valid envelope; empty is the correct answer"):
+    async with async_step(
+        "[2/5] GET the ledger → valid envelope; empty is the correct answer"
+    ) as s:
         body = _envelope(await portal.list_commissions())
         rows = body["data"]
-        assert body["total"] == len(rows) or body["total"] >= len(rows), (
-            f"`total` ({body['total']}) is smaller than the page it returned ({len(rows)})"
+        s.check(
+            "total", f">= page size ({len(rows)})", body["total"], ok=body["total"] >= len(rows)
         )
-        assert body.get("message"), "the envelope should carry a `message`"
-        for row in rows:
-            leaked = sorted(k for k in row if any(s.lower() in k.lower() for s in _SENSITIVE))
-            assert not leaked, f"credential material on a commission row: {leaked}"
-        logger.info("CHECK ledger reachable → OK (total={})", body["total"])
+        s.check("message", "<present>", body.get("message"), ok=bool(body.get("message")))
+        leaked = sorted(
+            {k for row in rows for k in row if any(w.lower() in k.lower() for w in _SENSITIVE)}
+        )
+        s.check("credential keys on rows", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[3/5] Every status in the enum is accepted"):
+    async with async_step("[3/5] Every status in the enum is accepted") as s:
         # The empty ledger cannot show that a filter NARROWS, but it can show that a legitimate
         # status is not rejected — which is what would break if the enum drifted from the schema.
         for status in _STATUSES:
             page = _envelope(await portal.list_commissions(params={"status": status}))
-            wrong = [r.get("status") for r in page["data"] if r.get("status") != status]
-            assert not wrong, f"status={status!r} also returned rows with {sorted(set(wrong))}"
-        logger.info("CHECK all {} status values accepted → OK", len(_STATUSES))
+            wrong = sorted({r.get("status") for r in page["data"] if r.get("status") != status})
+            s.check(
+                f"status={status}",
+                f"accepted, rows all {status}",
+                wrong or "accepted",
+                ok=not wrong,
+            )
 
-    async with async_step("[4/5] The ledger and its summary tell the same story"):
+    async with async_step("[4/5] The ledger and its summary tell the same story") as s:
         summary = (await portal.get_commissions_summary()).json().get("data") or {}
         missing = [t for t in _TOTALS if t not in summary]
-        assert not missing, f"the summary is missing {missing}: {sorted(summary)}"
+        s.check("summary totals present", "<all four>", missing or "<all four>", ok=not missing)
+        totals = {k: summary.get(k) for k in _TOTALS}
         if body["total"] == 0:
-            nonzero = {k: summary[k] for k in _TOTALS if summary[k] != 0}
-            assert not nonzero, (
-                f"the partner's ledger is empty but its summary reports {nonzero} — the totals "
-                "are not derived from the rows this partner actually owns"
+            # Non-zero totals on an empty ledger are not derived from the partner's own rows.
+            nonzero = {k: v for k, v in totals.items() if v != 0}
+            s.check(
+                "summary totals (empty ledger)", "<all 0>", nonzero or "<all 0>", ok=not nonzero
             )
-            logger.info("CHECK empty ledger ⇒ every summary total 0 → consistent → OK")
         else:
-            assert any(summary[k] > 0 for k in _TOTALS), (
-                f"the ledger holds {body['total']} row(s) but every summary total is 0"
+            s.check(
+                f"summary totals (ledger has {body['total']} row(s))",
+                "<at least one > 0>",
+                totals,
+                ok=any((v or 0) > 0 for v in totals.values()),
             )
-            logger.info("CHECK summary non-zero for a non-empty ledger → OK")
 
-    async with async_step("[5/5] `partnerId` in the query cannot widen the scope"):
+    async with async_step("[5/5] `partnerId` in the query cannot widen the scope") as s:
         # The controller takes partnerId from the JWT twice over and never from the query;
         # sending one must change nothing.
         widened = _envelope(await portal.list_commissions(params={"partnerId": _GHOST}))
-        assert widened["total"] == body["total"], (
-            f"passing partnerId={_GHOST} changed the total from {body['total']} to "
-            f"{widened['total']} — the scope must come from the JWT, never the query string"
-        )
-        logger.info("CHECK query partnerId does not widen the scope → OK")
+        s.check(f"total (partnerId={_GHOST} in query)", body["total"], widened["total"])
 
     logger.info("RESULT: own commission ledger verified — JWT-scoped and summary-consistent")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_commissions_payouts_024(sa_partners_client, settings, created_resources):
+async def test_partner_api_commissions_payouts_024(referral_portal):
     """PARTNER_API_COMMISSIONS_PAYOUTS_024: own commission ledger invalid input - correct rejection.
 
     Negative counterpart of _020: a status outside the enum, and nonsensical pagination.
 
     All cases run and failures are collected.
     """
-    async with async_step("[1/3] Setup: mint an active partner + portal session"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/3] Setup: the fixed Referral partner's portal session"):
+        portal, partner_id, _uid = referral_portal
         logger.info("SETUP: partner={}", partner_id)
 
     gaps: list[str] = []
 
     async with async_step(
         "[2/3] A status outside the enum → 400 listing all eight values", soft=gaps
-    ):
+    ) as s:
         resp = await portal.list_commissions(params={"status": "bogus"}, expected_status=None)
-        if resp.status_code != 400:
-            gaps.append(f"status='bogus' answered {resp.status_code}, expected 400")
-        elif missing := [s for s in _STATUSES if s not in resp.text]:
-            gaps.append(f"the 400 for a bad status does not list {missing}")
-        else:
-            logger.info("CHECK status='bogus' → 400 listing every status → OK")
+        s.check("HTTP status (status=bogus)", 400, resp.status_code)
+        if resp.status_code == 400:
+            missing = [x for x in _STATUSES if x not in resp.text]
+            s.check(
+                "allowed statuses listed", "<all eight>", missing or "<all eight>", ok=not missing
+            )
 
-    async with async_step("[3/3] Nonsensical pagination must be refused", soft=gaps):
+    async with async_step("[3/3] Nonsensical pagination must be refused", soft=gaps) as s:
+        # limit=-1 IS refused here, so the guard exists and misses these values. Same root
+        # cause as BUG-API-025/026/027/028 — BUG-API-030, one shared fix.
         for params in ({"limit": -1}, {"limit": 0}, {"page": "abc"}):
             r = await portal.list_commissions(params=params, expected_status=None)
-            if r.status_code == 200:
-                n = len((r.json() or {}).get("data") or [])
-                gaps.append(
-                    f"commissions {params} answered 200 with {n} row(s) instead of 400. "
-                    "limit=-1 IS refused on this very endpoint, so the guard exists and simply "
-                    "misses these values. FIFTH endpoint with the same root cause after "
-                    "BUG-API-025 (/v1/sa/deals), 026 (/portal/modules), 027 (/portal/clients) "
-                    "and 028 (/v1/sa/partner-attributions) — BUG-API-030, one shared fix"
-                )
-            elif r.status_code >= 500:
-                gaps.append(f"commissions {params} crashed the service ({r.status_code})")
-            else:
-                logger.info("CHECK commissions {} → {} → OK", params, r.status_code)
+            actual = (
+                f"200 with {len((r.json() or {}).get('data') or [])} row(s)"
+                if r.status_code == 200
+                else r.status_code
+            )
+            s.check(
+                f"commissions {params}",
+                "4xx (refused, not 200, not 5xx)",
+                actual,
+                ok=r.status_code != 200 and r.status_code < 500,
+            )
 
     assert not gaps, "Gaps on GET /portal/commissions:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: invalid status and page values refused")
+
+
+async def _portal_ledger(portal) -> list[dict]:
+    """Every row of a partner's own commission ledger (portal API, 100 a page)."""
+    rows: list[dict] = []
+    for page in range(1, 21):
+        body = _envelope(await portal.list_commissions(params={"page": page, "limit": 100}))
+        rows += body["data"]
+        if len(rows) >= body["total"] or not body["data"]:
+            break
+    return rows
+
+
+async def _sa_ledger(sa_commissions_client, partner_id: str) -> list[dict]:
+    """Every row the SA ledger lists for *partner_id* (100 a page)."""
+    rows: list[dict] = []
+    for page in range(1, 21):
+        body = await sa_commissions_client.list_commissions(
+            partner_id=partner_id, page=page, limit=100
+        )
+        rows += body.data or []
+        if len(rows) >= (body.total or 0) or not body.data:
+            break
+    return rows
+
+
+@pytest.mark.api
+@pytest.mark.regression
+async def test_partner_api_commissions_payouts_015(
+    referral_portal, channel_portal, sa_commissions_client
+):
+    """PARTNER_API_COMMISSIONS_PAYOUTS_015: two partners' commission ledgers stay separate.
+
+    The plan names "Pack vs Channel"; staging has no Pack partner type, so the two fixed
+    partners of different types stand in: Referral (`PARTNER_REFERRAL_*`) and Channel
+    (`PARTNER_CHANNEL_*`). Each portal ledger holds only its own partner's rows, no row is in
+    both, and the SA ledger filtered by each partner lists exactly that partner's portal rows.
+    Read-only. BLOCKED when either partner has no commission yet.
+    """
+    referral, referral_id, _ = referral_portal
+    channel, channel_id, _ = channel_portal
+
+    async with async_step("Setup: both partners hold commissions (portal ledgers)"):
+        ledgers = {
+            referral_id: await _portal_ledger(referral),
+            channel_id: await _portal_ledger(channel),
+        }
+        empty = [pid for pid, rows in ledgers.items() if not rows]
+        if empty:
+            pytest.skip(f"BLOCKED: no commission yet for partner(s) {empty}")
+        logger.info(
+            "SETUP: {} Referral row(s), {} Channel row(s)",
+            len(ledgers[referral_id]),
+            len(ledgers[channel_id]),
+        )
+
+    async with async_step("[1/3] Each portal ledger holds only its own partner's rows") as s:
+        for pid, rows in ledgers.items():
+            foreign = sorted(
+                {str(r.get("partnerId")) for r in rows if str(r.get("partnerId")) != pid}
+            )
+            s.check(f"partnerId of every row ({pid})", pid, foreign or pid, ok=not foreign)
+
+    async with async_step("[2/3] No commission is in both ledgers") as s:
+        shared = sorted(
+            {r["_id"] for r in ledgers[referral_id]} & {r["_id"] for r in ledgers[channel_id]}
+        )
+        s.check("rows in both", "<none>", shared or "<none>", ok=not shared)
+
+    async with async_step("[3/3] The SA ledger per partner lists exactly that partner's rows") as s:
+        for pid, rows in ledgers.items():
+            sa_rows = await _sa_ledger(sa_commissions_client, pid)
+            portal_ids, sa_ids = {r["_id"] for r in rows}, {r["_id"] for r in sa_rows}
+            s.check(
+                f"SA rows for {pid}",
+                f"== the portal's {len(portal_ids)}",
+                f"{len(sa_ids)} (only SA: {sorted(sa_ids - portal_ids)[:3]}, "
+                f"only portal: {sorted(portal_ids - sa_ids)[:3]})",
+                ok=sa_ids == portal_ids,
+            )
+
+    logger.info("RESULT: the Referral and Channel commission ledgers are fully separate")

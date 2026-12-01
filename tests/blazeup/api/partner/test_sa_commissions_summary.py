@@ -49,54 +49,48 @@ async def test_partner_api_commissions_payouts_019(sa_commissions_client):
 
     Read-only — no setup, no teardown.
     """
-    async with async_step("[1/4] GET the summary → a valid envelope with all four totals"):
+    async with async_step("[1/4] GET the summary → a valid envelope with all four totals") as s:
         resp = await sa_commissions_client.get_summary()
         data = _data(resp)
-        assert isinstance(data, dict), f"`data` must be an object, got {type(data).__name__}"
+        s.check("data", "<object>", type(data).__name__, ok=isinstance(data, dict))
+        assert isinstance(data, dict), "`data` must be an object"  # read below
         missing = [t for t in _TOTALS if t not in data]
-        assert not missing, f"the summary is missing {missing}: {sorted(data)}"
-        assert resp.json().get("message"), "the envelope should carry a `message`"
-        logger.info("CHECK summary envelope → OK ({})", {k: data[k] for k in _TOTALS})
+        s.check("totals present", "<all four>", missing or "<all four>", ok=not missing)
+        message = resp.json().get("message")
+        s.check("message", "<present>", message, ok=bool(message))
 
-    async with async_step("[2/4] Every total is an integer number of cents, never negative"):
+    async with async_step("[2/4] Every total is an integer number of cents, never negative") as s:
+        # A float would accumulate rounding error; clawback exposure is a positive magnitude.
         for key in _TOTALS:
-            value = data[key]
-            assert isinstance(value, int) and not isinstance(value, bool), (
-                f"{key} is {type(value).__name__} ({value!r}) — a cents total must be an int; "
-                "a float would accumulate rounding error across the ledger"
+            value = data.get(key)
+            s.check(
+                key,
+                "<int cents >= 0>",
+                value,
+                ok=isinstance(value, int) and not isinstance(value, bool) and value >= 0,
             )
-            assert value >= 0, (
-                f"{key} is negative ({value}). Even clawback exposure is expressed as a "
-                "positive magnitude, so a negative here is a sign error"
-            )
-        logger.info("CHECK all four totals int and >= 0 → OK")
 
-    async with async_step("[3/4] No credential material on the summary"):
-        leaked = sorted(k for k in data if any(s.lower() in k.lower() for s in _SENSITIVE))
-        assert not leaked, f"credential material on the commission summary: {leaked}"
-        logger.info("CHECK summary carries no credential field → OK")
+    async with async_step("[3/4] No credential material on the summary") as s:
+        leaked = sorted(k for k in data if any(w.lower() in k.lower() for w in _SENSITIVE))
+        s.check("credential keys", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[4/4] The summary does not contradict the ledger it summarises"):
+    async with async_step("[4/4] The summary does not contradict the ledger it summarises") as s:
         ledger = await sa_commissions_client.list_commissions(limit=1)
         rows = ledger.total or 0
+        totals = {k: data.get(k) for k in _TOTALS}
         if rows == 0:
             # Every total must then be zero: a figure with no rows behind it is invented.
-            nonzero = {k: data[k] for k in _TOTALS if data[k] != 0}
-            assert not nonzero, (
-                f"the ledger holds 0 commissions but the summary reports {nonzero} — the totals "
-                "are not derived from the rows"
-            )
-            logger.info("CHECK ledger empty and every total 0 → consistent → OK")
+            nonzero = {k: v for k, v in totals.items() if v != 0}
+            s.check("totals (ledger empty)", "<all 0>", nonzero or "<all 0>", ok=not nonzero)
         else:
-            assert any(data[k] > 0 for k in _TOTALS), (
-                f"the ledger holds {rows} commission(s) but every total is 0 — the summary is "
-                "not reading the ledger"
+            s.check(
+                f"totals (ledger has {rows} row(s))",
+                "<at least one > 0>",
+                totals,
+                ok=any((v or 0) > 0 for v in totals.values()),
             )
-            assert data["totalEarnedCents"] >= data["totalPaidCents"], (
-                f"totalPaidCents ({data['totalPaidCents']}) exceeds totalEarnedCents "
-                f"({data['totalEarnedCents']}) — more has been paid out than was ever earned"
-            )
-            logger.info("CHECK totals consistent with {} ledger row(s) → OK", rows)
+            earned, paid = data.get("totalEarnedCents") or 0, data.get("totalPaidCents") or 0
+            s.check("totalPaidCents", f"<= totalEarnedCents ({earned})", paid, ok=earned >= paid)
 
     logger.info("RESULT: SA commission summary verified — typed, non-negative, ledger-consistent")
 
@@ -119,64 +113,49 @@ async def test_partner_api_commissions_payouts_023(sa_commissions_client):
     """
     gaps: list[str] = []
 
-    async with async_step("[1/4] A well-formed commission id that does not exist → 4xx", soft=gaps):
+    async with async_step(
+        "[1/4] A well-formed commission id that does not exist → 4xx", soft=gaps
+    ) as s:
         resp = await sa_commissions_client.get_commission(_GHOST, expected_status=None)
-        if resp.status_code == 200:
-            gaps.append(f"a ghost commission id answered 200: {resp.text[:160]}")
-        elif resp.status_code >= 500:
-            gaps.append(
-                f"a ghost commission id crashed the service ({resp.status_code}): "
-                f"{resp.text[:160]}. A missing record is a refusal, not a server error"
-            )
-        else:
-            logger.info("CHECK ghost commission id → {} → OK", resp.status_code)
+        s.check(
+            "HTTP status (ghost id)",
+            "4xx (not 200, not 5xx)",
+            resp.status_code,
+            ok=resp.status_code != 200 and resp.status_code < 500,
+        )
 
-    async with async_step("[2/4] An id that is not an id at all → 400", soft=gaps):
+    async with async_step("[2/4] An id that is not an id at all → 400", soft=gaps) as s:
         resp = await sa_commissions_client.get_commission("not-an-id", expected_status=None)
-        if resp.status_code != 400:
-            gaps.append(f"a malformed commission id answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed commission id → 400 → OK")
+        s.check("HTTP status (id=not-an-id)", 400, resp.status_code)
 
-    async with async_step("[3/4] `summary` must stay a route, not be read as an id", soft=gaps):
+    async with async_step(
+        "[3/4] `summary` must stay a route, not be read as an id", soft=gaps
+    ) as s:
         # /summary is declared before /:id; if that order ever flips, this returns a
         # "not found" for an id literally called "summary" instead of the totals.
         resp = await sa_commissions_client.get_summary(expected_status=None)
-        if resp.status_code != 200:
-            gaps.append(
-                f"GET /v1/sa/commissions/summary answered {resp.status_code} — the `summary` "
-                "route is being matched by `:id` instead of its own handler"
+        s.check("HTTP status (/summary)", 200, resp.status_code)
+        if resp.status_code == 200:
+            s.check(
+                "body",
+                "contains totalEarnedCents",
+                resp.text[:80],
+                ok="totalEarnedCents" in resp.text,
             )
-        elif "totalEarnedCents" not in resp.text:
-            gaps.append(f"the summary route returned something else entirely: {resp.text[:160]}")
-        else:
-            logger.info("CHECK `summary` resolves to the summary route → OK")
 
     async with async_step(
         "[4/4] Ledger filters: bad status → 400, ghost partnerId → 200 empty", soft=gaps
-    ):
+    ) as s:
         resp = await sa_commissions_client.raw_list_commissions(status="bogus")
-        if resp.status_code != 400:
-            gaps.append(f"status='bogus' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK status='bogus' → 400 → OK")
+        s.check("HTTP status (status=bogus)", 400, resp.status_code)
 
         resp = await sa_commissions_client.raw_list_commissions(partnerId="not-an-id")
-        if resp.status_code != 400:
-            gaps.append(f"partnerId='not-an-id' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed partnerId filter → 400 → OK")
+        s.check("HTTP status (partnerId=not-an-id)", 400, resp.status_code)
 
         resp = await sa_commissions_client.raw_list_commissions(partnerId=_GHOST)
-        if resp.status_code != 200:
-            gaps.append(
-                f"a ghost partnerId answered {resp.status_code}; a valid-format id with no "
-                "matches is an empty result, not an error"
-            )
-        elif (n := (resp.json() or {}).get("total")) != 0:
-            gaps.append(f"a ghost partnerId returned total={n} — the filter was ignored")
-        else:
-            logger.info("CHECK ghost partnerId → 200 empty → OK")
+        s.check("HTTP status (ghost partnerId)", 200, resp.status_code)
+        if resp.status_code == 200:
+            s.check("total (ghost partnerId)", 0, (resp.json() or {}).get("total"))
 
     assert not gaps, "Gaps on GET /v1/sa/commissions:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: commission detail and filters refuse every invalid input")

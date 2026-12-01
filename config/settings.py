@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AnyHttpUrl, Field, model_validator
+from pydantic import AliasChoices, AnyHttpUrl, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +16,8 @@ def _resolve_env_file() -> Path:
     The suite used to be split per domain (blazeup_admin / blazeup_partner), but
     the two share one API gateway, so they are merged into a single ``blazeup``
     domain. The SA/admin actor and the partner actor are distinguished by
-    ``ADMIN_*`` / ``PARTNER_*`` keys inside this one file — not separate files.
+    ``ADMIN_*`` / ``PARTNER_CHANNEL_*`` / ``PARTNER_REFERRAL_*`` keys inside this one
+    file — not separate files.
     """
     return _PROJECT_ROOT / "config" / "blazeup" / ".env"
 
@@ -45,19 +46,48 @@ class Settings(BaseSettings):
     # chain is off (Required approvers = 0).
     admin2_email: str | None = Field(default=None)
     admin2_password: str | None = Field(default=None)
+    # Third SA actor — a SECOND approver, so a chain of 2 non-creating approvers can be
+    # tested (one approved, the other pending). Optional: those TCs report BLOCKED without it.
+    admin3_email: str | None = Field(default=None)
+    admin3_password: str | None = Field(default=None)
     # Partner actor — optional (only needed for direct partner-login tests; the
     # current partner-portal tests mint a throwaway partner from the SA side).
     partner_base_url: AnyHttpUrl | None = Field(
         default=None, description="Partner portal UI root, e.g. https://stgpartners.blazeup.ai"
     )
-    partner_email: str | None = Field(default=None)
-    partner_password: str | None = Field(default=None)
+    # The default portal account — a CHANNEL partner (its deals are Reseller, req 2.2). Every
+    # portal test signs in as it. Renamed from PARTNER_EMAIL / _PASSWORD / _TOTP_SECRET on
+    # 2026-10-26; the old names are still read as a fallback so an older .env keeps working.
+    partner_channel_email: str | None = Field(
+        default=None, validation_alias=AliasChoices("PARTNER_CHANNEL_EMAIL", "PARTNER_EMAIL")
+    )
+    partner_channel_password: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PARTNER_CHANNEL_PASSWORD", "PARTNER_PASSWORD"),
+    )
     # TOTP shared secret (base32) for the partner portal's two-factor step. The
     # portal added 2FA (email+password → 6-digit TOTP from an authenticator app).
     # Put the enrolment "setup key" here (config/blazeup/.env, gitignored) so the
     # login helper can generate the current code with pyotp. Optional: when unset,
     # the login flow behaves as the pre-2FA single-step form.
-    partner_totp_secret: str | None = Field(default=None)
+    partner_channel_totp_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PARTNER_CHANNEL_TOTP_SECRET", "PARTNER_TOTP_SECRET"),
+    )
+    # Second fixed partner account, of type REFERRAL — tests that depend on the partner type
+    # run once per account (the Channel account above → Reseller deals, this one → Referral).
+    # Optional: when unset, the Referral TCs report BLOCKED.
+    partner_referral_email: str | None = Field(default=None)
+    partner_referral_password: str | None = Field(default=None)
+    partner_referral_totp_secret: str | None = Field(default=None)
+    # A fixed NON-ADMIN (Viewer) member of the Channel partner — for role-dependent TCs
+    # (viewer permissions, the non-admin 2FA disable flow) now that a throwaway member can
+    # no longer be minted (invites mail an activation link). Kept with 2FA OFF: leave the
+    # TOTP secret empty unless the account is enrolled. Optional: those TCs are BLOCKED
+    # without it. Never disable / lock / reset it in a test.
+    partner_viewer_email: str | None = Field(default=None)
+    partner_viewer_password: str | None = Field(default=None)
+    partner_viewer_totp_secret: str | None = Field(default=None)
     # Tenant admin for the deal-win provisioning TC (PARTNER_API_TENANT_PROVISIONING_
     # ATTRIBUTION_002). Provisioning mails the new tenant's credentials / confirmation to
     # this address, so it must be a REAL mailbox someone reads — never a throwaway. The TC
@@ -73,6 +103,11 @@ class Settings(BaseSettings):
     # tenant `country` as alpha-2 ('VN'). One value drives the tenant country, the admin
     # phone's countryCode and the prospect country, so the three can never disagree.
     provision_admin_country: str = Field(default="VN", pattern=r"^[A-Z]{2}$")
+    # Internal `x-api-key` of sa-partners-api — the only credential the BE's temporary
+    # `POST /v1/sa/admin/test-payment-event` accepts (an SA bearer token gets 403 "This api
+    # only for backend communication"). Secret: gitignored .env only. Optional: without it
+    # the commission-accrual TCs report BLOCKED before they provision anything.
+    sa_internal_api_key: str | None = Field(default=None)
     headless: bool = Field(default=True)
     browser: Literal["chromium", "firefox", "webkit"] = Field(default="chromium")
     slow_mo: int = Field(default=0, ge=0)

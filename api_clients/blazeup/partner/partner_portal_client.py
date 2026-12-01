@@ -40,20 +40,6 @@ _DIRECTORY = "/sa-partners-api/v1/partner/directory/users"
 _StatusArg = int | tuple[int, ...] | None
 
 
-def _query(partner_id: str | None, extra: dict | None) -> dict:
-    """Build the query for the per-member rollups.
-
-    ``partner_id=None`` OMITS the parameter rather than sending an empty one — that is the
-    negative case (the backend answers 400 "partnerId must be a mongodb id"), and a test must
-    be able to reach it through a named method. Sending ``partnerId=`` empty would exercise a
-    different rule.
-    """
-    query = dict(extra or {})
-    if partner_id is not None:
-        query["partnerId"] = partner_id
-    return query
-
-
 class PartnerPortalClient(BaseClient):
     """Client for the partner-portal + partner-auth endpoints (sa-partners-api)."""
 
@@ -89,11 +75,25 @@ class PartnerPortalClient(BaseClient):
         both as the query filter and as the separate scope argument — so ``partnerId`` is not a
         parameter here and sending one cannot widen the result.
 
-        The ledger is empty on staging and stays that way: a row only accrues after a
-        provisioned tenant's first payment (G1), which automation cannot trigger.
+        Rows accrue from a client payment; on staging automation triggers one through the BE's
+        temporary test tool (see ``SaCommissionsClient.simulate_payment_event``).
         """
         return await self.get(
             f"{_PORTAL}/commissions", params=params, expected_status=expected_status
+        )
+
+    async def dispute_commission(
+        self, commission_id: str, *, reason: str, expected_status: _StatusArg = None
+    ) -> httpx.Response:
+        """POST dispute one of the partner's own commissions → ``disputed``.
+
+        Scoped by the JWT: another partner's commission is not found. PAID → 400; already
+        disputed → 409 (BE 2026-11-04).
+        """
+        return await self.post(
+            f"{_PORTAL}/commissions/{commission_id}/dispute",
+            json={"reason": reason},
+            expected_status=expected_status,
         )
 
     async def get_territories(self, *, expected_status: _StatusArg = 200) -> httpx.Response:
@@ -163,18 +163,89 @@ class PartnerPortalClient(BaseClient):
 
     async def get_client(
         self,
-        attribution_id: str,
+        client_tenant_id: str,
         *,
         expected_status: _StatusArg = 200,
     ) -> httpx.Response:
-        """GET one own client by ATTRIBUTION id (not a tenant id).
+        """GET one own client's Health Card, keyed on the CLIENT TENANT id.
 
-        Scoped by the JWT: an attribution belonging to another partner is refused with the
-        SAME 400 ``Attribution {id} not found`` as an id that does not exist at all
-        (``findByIdScoped``), so a caller cannot probe for foreign ids by message.
+        Re-measured 2026-10-15 — the route changed and this method was passing the wrong
+        id. It is keyed on ``clientTenantId`` (the zero-padded tenant id, e.g. ``000363``),
+        NOT the attribution ``_id``: the OpenAPI path parameter is ``{clientTenantId}``,
+        and passing an attribution id answers ``404 Client {id} not found``. The previous
+        docstring ("by ATTRIBUTION id", "400 Attribution … not found") described the older
+        contract.
+
+        Scoped by the JWT. A client of another partner, a terminated one, a sandbox and an
+        id that never existed all answer the SAME 404, so a caller cannot tell them apart.
+
+        The body is a card of INDEPENDENT sections (``header``, ``health``, ``tickets``,
+        ``narrative``, ``renewal``, ``commissions``, ``commissionTerms``); each is either
+        ``{available: true, data}`` or ``{available: false, reason}``, and one unavailable
+        section never fails the card.
         """
         return await self.get(
-            f"{_PORTAL}/clients/{attribution_id}", expected_status=expected_status
+            f"{_PORTAL}/clients/{client_tenant_id}", expected_status=expected_status
+        )
+
+    async def disable_team_member(
+        self,
+        user_id: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        expected_status: _StatusArg = 200,
+    ) -> httpx.Response:
+        """POST disable a member of the caller's OWN partner org (partner-admin surface).
+
+        The twin of the SA route, with two extra rules of its own: disabling yourself is
+        refused 400 "You cannot disable your own account", and a member of another partner
+        answers the same 404 as an id that does not exist, so the directory cannot be used
+        to probe for other orgs' user ids. ``reason`` is mandatory and audited.
+
+        ``payload`` is passed verbatim so the negative cases (missing / empty / oversized
+        reason) can reach the validator.
+        """
+        return await self.post(
+            f"{_DIRECTORY}/{user_id}/disable",
+            json={"reason": "QA automation"} if payload is None else payload,
+            expected_status=expected_status,
+        )
+
+    async def enable_team_member(
+        self,
+        user_id: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        expected_status: _StatusArg = 200,
+    ) -> httpx.Response:
+        """POST re-enable a member of the caller's OWN partner org. ``reason`` is optional.
+
+        Per the BE guide §1.4 a partner admin must NOT be able to re-enable a user that SA
+        disabled — that case is documented as 409 "Contact your programme manager".
+        """
+        return await self.post(
+            f"{_DIRECTORY}/{user_id}/enable",
+            json={} if payload is None else payload,
+            expected_status=expected_status,
+        )
+
+    async def get_client_commissions(
+        self,
+        client_tenant_id: str,
+        *,
+        params: dict[str, Any] | None = None,
+        expected_status: _StatusArg = 200,
+    ) -> httpx.Response:
+        """GET the paginated commission history of ONE own client.
+
+        Same key and the same uniform 404 as :meth:`get_client`. Paging is ``skip``/``limit``
+        (``limit`` 1–100). Rows stay empty until commission accrual from billing is switched
+        on (BE review finding G5-1), so an empty list is the correct answer today, not a bug.
+        """
+        return await self.get(
+            f"{_PORTAL}/clients/{client_tenant_id}/commissions",
+            params=params,
+            expected_status=expected_status,
         )
 
     # ── Portal: payout / bank accounts (PRD §9.3, admin-only) ────────────────
@@ -395,6 +466,39 @@ class PartnerPortalClient(BaseClient):
             expected_status=expected_status,
         )
 
+    # ── Two-factor enrolment (first login of an admin) ──────────────────────
+    # Probed 2026-10-26: a freshly invited user signs in with the temp password and gets
+    # tokens straight away (no MFA yet); setup returns {secret, qrDataUrl, uri}, enrol takes
+    # the 6-digit code (400 "Invalid TOTP code" on a wrong one). Once enrolled, login answers
+    # {mfaRequired, method, challengeToken} instead and verify (401 on a wrong code) issues
+    # the tokens.
+
+    async def mfa_setup(
+        self, method: str = "totp", *, expected_status: _StatusArg = (200, 201)
+    ) -> httpx.Response:
+        """POST begin MFA enrolment (``totp`` | ``email_otp``) → secret + otpauth uri."""
+        return await self.post(
+            f"{_AUTH}/mfa/setup", json={"method": method}, expected_status=expected_status
+        )
+
+    async def mfa_enroll_totp(
+        self, code: str, *, expected_status: _StatusArg = (200, 201, 204)
+    ) -> httpx.Response:
+        """POST confirm the TOTP enrolment with the current 6-digit code (204, no body)."""
+        return await self.post(
+            f"{_AUTH}/mfa/totp/enroll", json={"code": code}, expected_status=expected_status
+        )
+
+    async def mfa_verify(
+        self, challenge_token: str, code: str, *, expected_status: _StatusArg = (200, 201)
+    ) -> httpx.Response:
+        """POST complete a 2FA login: the login's challengeToken + the current TOTP code."""
+        return await self.post(
+            f"{_AUTH}/mfa/verify",
+            json={"challengeToken": challenge_token, "code": code},
+            expected_status=expected_status,
+        )
+
     # ── Directory: the partner org's own team (PRD §4.10) ────────────────────
 
     async def list_team_members(
@@ -439,34 +543,29 @@ class PartnerPortalClient(BaseClient):
     async def get_team_member_deals(
         self,
         user_id: str,
-        partner_id: str | None,
         *,
         params: dict | None = None,
         expected_status: _StatusArg = 200,
     ) -> httpx.Response:
-        """GET the deals attributed to one team member. ``partnerId`` is a REQUIRED query.
+        """GET the deals attributed to one team member.
 
-        Measured 2026-09-17: neither parameter filters. ``userId`` and ``partnerId`` are both
-        validated (a missing/malformed ``partnerId`` is a 400 "must be a mongodb id") and then
-        ignored — a member who registered nothing returns the partner's deals, and so does a
-        ghost id. Scoping is taken from the JWT and DOES hold: another partner passing this
-        partnerId gets an empty list, never these deals. Tracked as BUG-API-023.
+        The partner comes from the JWT. The ``partnerId`` query it used to require was
+        validated and then ignored (BUG-API-054), so BE PR #204 (2026-10-29) dropped it.
         """
         return await self.get(
             f"{_DIRECTORY}/{user_id}/deals",
-            params=_query(partner_id, params),
+            params=dict(params or {}),
             expected_status=expected_status,
         )
 
     async def get_team_member_commissions(
         self,
         user_id: str,
-        partner_id: str | None,
         *,
         params: dict | None = None,
         expected_status: _StatusArg = 200,
     ) -> httpx.Response:
-        """GET one team member's commission rows. ``partnerId`` is a REQUIRED query.
+        """GET one team member's commission rows (partner taken from the JWT, no partnerId).
 
         An empty ledger is legitimate. Winning a deal does NOT earn a commission: since the v1
         cutover the row accrues from the payment-gateway trigger once the provisioned tenant's
@@ -474,7 +573,7 @@ class PartnerPortalClient(BaseClient):
         """
         return await self.get(
             f"{_DIRECTORY}/{user_id}/commissions",
-            params=_query(partner_id, params),
+            params=dict(params or {}),
             expected_status=expected_status,
         )
 

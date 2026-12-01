@@ -34,36 +34,19 @@ async def test_partner_ui_sa_partner_module_011(make_page):
         await analytics.open()
         await analytics.wait_ready()
 
-    async with async_step("[1/3] Summary KPI cards + Deal Funnel stages render"):
-        for label in PartnerAnalyticsPage.KPI_CARDS:
-            assert await analytics.kpi_card(label).is_visible(), (
-                f"analytics KPI card '{label}' must be visible"
-            )
-        for stage in PartnerAnalyticsPage.FUNNEL_STAGES:
-            assert await analytics.funnel_stage(stage).is_visible(), (
-                f"Deal Funnel stage '{stage}' must be visible"
-            )
-        logger.info(
-            "CHECK KPIs + funnel → OK ({} | {})",
-            ", ".join(PartnerAnalyticsPage.KPI_CARDS),
-            ", ".join(PartnerAnalyticsPage.FUNNEL_STAGES),
+    async with async_step("[1/3] Summary KPI cards + Deal Funnel stages render") as s:
+        await s.check_all_visible("KPI cards", PartnerAnalyticsPage.KPI_CARDS, analytics.kpi_card)
+        await s.check_all_visible(
+            "funnel stages", PartnerAnalyticsPage.FUNNEL_STAGES, analytics.funnel_stage
         )
 
-    async with async_step("[2/3] The Tier Distribution + Top Partners sections render"):
-        for name in PartnerAnalyticsPage.SECTIONS:
-            assert await analytics.section(name).is_visible(), (
-                f"analytics section '{name}' must be visible"
-            )
-        logger.info("CHECK sections → OK ({})", ", ".join(PartnerAnalyticsPage.SECTIONS))
+    async with async_step("[2/3] The Tier Distribution + Top Partners sections render") as s:
+        await s.check_all_visible("sections", PartnerAnalyticsPage.SECTIONS, analytics.section)
 
-    async with async_step("[3/3] The analytics data loads without a server error"):
+    async with async_step("[3/3] The analytics data loads without a server error") as s:
         await analytics.wait_data_settled()  # the queries are async — wait, don't race them
+        # A server error means an analytics query is rejected (backend defect, confirm with BE).
         err = await analytics.server_error_text()
-        assert not err, (
-            "the analytics dashboard must load its data, but a query fails with a backend "
-            f"error: {err!r}. The dashboard shell renders but a paginated analytics query "
-            "is rejected (limit must not exceed 100) — a backend defect. Confirm with BE."
-        )
-        logger.info("CHECK data loads → OK (no server error banner)")
+        s.check("server error banner", "<none>", err or "<none>", ok=not err)
 
     logger.info("RESULT: SA analytics dashboard shows funnel + KPIs + sections with data loaded")

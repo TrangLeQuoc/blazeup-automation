@@ -49,8 +49,8 @@ ADMIN_PASSWORD=your-password
 
 # Partner actor (partner endpoints /v1/partner/*) — optional
 PARTNER_BASE_URL=https://stgpartners.blazeup.ai
-PARTNER_EMAIL=your-partner-user@example.com
-PARTNER_PASSWORD=your-password
+PARTNER_CHANNEL_EMAIL=your-partner-user@example.com
+PARTNER_CHANNEL_PASSWORD=your-password
 
 HEADLESS=true
 BROWSER=chromium
@@ -201,7 +201,7 @@ one test suite; only the UI origin + credentials differ.
 | Actor | UI origin | Endpoints | Credentials |
 |-------|-----------|-----------|-------------|
 | **Admin / SA** | `https://stgsa.blazeup.ai` | `/sa-partners-api/v1/sa/*` | `ADMIN_EMAIL` / `ADMIN_PASSWORD` |
-| **Partner** | `https://stgpartners.blazeup.ai` | `/sa-partners-api/v1/partner/*` | `PARTNER_EMAIL` / `PARTNER_PASSWORD` |
+| **Partner** | `https://stgpartners.blazeup.ai` | `/sa-partners-api/v1/partner/*` | `PARTNER_CHANNEL_EMAIL` / `PARTNER_CHANNEL_PASSWORD` |
 
 > Partner-portal tests mint a throwaway partner from the SA side (create → approve →
 > invite → log in), so they run as one self-contained test under the shared runner.
@@ -516,7 +516,7 @@ Secret names match the `.env` keys 1:1 (CI writes them straight to the environme
 |--------|---------|
 | `API_BASE_URL` | shared API gateway |
 | `ADMIN_BASE_URL` / `ADMIN_EMAIL` / `ADMIN_PASSWORD` | SA UI origin + login |
-| `PARTNER_BASE_URL` / `PARTNER_EMAIL` / `PARTNER_PASSWORD` | Partner UI origin + login |
+| `PARTNER_BASE_URL` / `PARTNER_CHANNEL_EMAIL` / `PARTNER_CHANNEL_PASSWORD` | Partner UI origin + login |
 | `GROQ_API_KEY` | AI triage (Groq provider) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram notifications |
 

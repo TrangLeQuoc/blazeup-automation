@@ -25,7 +25,9 @@ class PartnerAnalyticsLocators:
     )
 
     # Deal Funnel stages (in order).
-    FUNNEL_STAGES = ("Registered", "Approved", "In Progress", "Won")
+    # 2026-10-22: "In Progress" was replaced by "Closed" (won + lost), with conversion
+    # ratios (Reg → Approved, Closed → Won, Overall) under the stages.
+    FUNNEL_STAGES = ("Registered", "Approved", "Closed", "Won")
 
     # Named section panels.
     SECTIONS = ("Deal Funnel", "Tier Distribution", "Top Partners by ARR")

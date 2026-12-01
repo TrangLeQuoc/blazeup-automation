@@ -1,8 +1,8 @@
 """SA Commissions API client + response schema (service: sa-partners-api).
 
-SA-side commission ledger under ``/v1/sa/commissions`` — a read-only, paginated +
-filterable list of partner commissions (plus per-id detail and write actions like
-approve / clawback / dispute / mark-paid, not modelled here yet).
+SA-side commission ledger under ``/v1/sa/commissions`` — a paginated + filterable list
+of partner commissions, per-id detail, and the approve / mark-paid writes the
+deal-lifecycle E2E drives (clawback / dispute are not modelled here yet).
 
 Maps to the Partner Platform test plan: PARTNER_API_COMMISSIONS_PAYOUTS_*.
 """
@@ -16,6 +16,10 @@ from api_clients.base_client import BaseClient
 
 _COMMISSIONS_PATH = "/sa-partners-api/v1/sa/commissions"
 _RATE_TABLE_PATH = "/sa-partners-api/v1/sa/rate-table"
+# BE-provided test tool (spec: "[TEMPORARY TEST TOOL] Simulate a client payment event to
+# trigger commission accrual"). Refused 403 "This api only for backend communication" for
+# an SA bearer token on 2026-10-23 — it wants the internal api-key.
+_TEST_PAYMENT_EVENT_PATH = "/sa-partners-api/v1/sa/admin/test-payment-event"
 
 
 class RateWriteResponse(BaseModel):
@@ -109,6 +113,129 @@ class SaCommissionsClient(BaseClient):
         """
         return await self.get(
             f"{_COMMISSIONS_PATH}/{commission_id}", expected_status=expected_status
+        )
+
+    async def simulate_payment_event(
+        self,
+        body: dict[str, Any],
+        *,
+        api_key: str | None = None,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """POST a simulated client payment — the only trigger automation has for accrual.
+
+        Body ``AdminTestPaymentEventDto``: ``tenantId`` + ``amountMinorUnits`` required;
+        ``currency``, ``invoiceId``, ``transactionId``, ``occurredAt`` optional. Raw, because
+        the caller must tell "accrued" apart from "this tool is not open to us" (403).
+
+        Auth is the internal ``x-api-key`` (``IS_API_KEY``), not the SA token — pass
+        ``settings.sa_internal_api_key``. A 200 only proves the publish: the commission row is
+        written later by the accrual consumer, so the caller polls the ledger.
+        """
+        headers = {"x-api-key": api_key} if api_key else None
+        return await self.post(
+            _TEST_PAYMENT_EVENT_PATH, json=body, headers=headers, expected_status=expected_status
+        )
+
+    async def set_approval_config(
+        self,
+        commission_id: str,
+        *,
+        required_approvers: int,
+        approvers: list[str],
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """PUT one commission's approval chain (count + approver ids), like deals/partners."""
+        return await self.put(
+            f"{_COMMISSIONS_PATH}/{commission_id}/approval-config",
+            json={"requiredApprovers": required_approvers, "approvers": approvers},
+            expected_status=expected_status,
+        )
+
+    async def approve_commission(
+        self,
+        commission_id: str,
+        *,
+        notes: str | None = None,
+        expected_status: int | tuple[int, ...] | None = 201,
+    ) -> httpx.Response:
+        """POST approve a commission for payout (an SA decision — no money moves yet)."""
+        body = {} if notes is None else {"notes": notes}
+        return await self.post(
+            f"{_COMMISSIONS_PATH}/{commission_id}/approve",
+            json=body,
+            expected_status=expected_status,
+        )
+
+    async def mark_commission_paid(
+        self,
+        commission_id: str,
+        *,
+        payment_ref: str,
+        expected_status: int | tuple[int, ...] | None = 201,
+    ) -> httpx.Response:
+        """POST mark an APPROVED commission as paid (finance confirms the disbursement)."""
+        return await self.post(
+            f"{_COMMISSIONS_PATH}/{commission_id}/mark-paid",
+            json={"paymentRef": payment_ref},
+            expected_status=expected_status,
+        )
+
+    async def dispute_commission(
+        self,
+        commission_id: str,
+        *,
+        reason: str,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """POST dispute a commission as SA staff → ``disputed``.
+
+        BE (2026-11-04): allowed from earned / accrued / pending_approval / approved / clawback;
+        PAID → 400 "Paid commissions cannot be disputed"; already disputed → 409.
+        """
+        return await self.post(
+            f"{_COMMISSIONS_PATH}/{commission_id}/dispute",
+            json={"reason": reason},
+            expected_status=expected_status,
+        )
+
+    async def reject_commission(
+        self,
+        commission_id: str,
+        *,
+        reason: str,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """POST reject a commission as an approver on its chain → ``disputed`` (no "rejected").
+
+        Needs an approval chain (none → 400 "use dispute") and a caller on that chain.
+        """
+        return await self.post(
+            f"{_COMMISSIONS_PATH}/{commission_id}/reject",
+            json={"reason": reason},
+            expected_status=expected_status,
+        )
+
+    async def clawback_commission(
+        self,
+        commission_id: str,
+        *,
+        reason: str,
+        clawback_amount: int | None = None,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """POST claw back a PAID commission (manual SA action) → ``clawback``.
+
+        ``clawback_amount`` is WHOLE units of the row currency (ADR 029), 1..net amount; omitted
+        = the whole net amount. Not PAID → 400; already clawed back → 409.
+        """
+        body: dict[str, Any] = {"reason": reason}
+        if clawback_amount is not None:
+            body["clawbackAmountCents"] = clawback_amount
+        return await self.post(
+            f"{_COMMISSIONS_PATH}/{commission_id}/clawback",
+            json=body,
+            expected_status=expected_status,
         )
 
     async def list_rate_table(

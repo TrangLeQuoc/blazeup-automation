@@ -22,6 +22,7 @@ tracker nobody had agreed to (twelve rows on 2026-10-08/09, most of which passed
 days later).
 """
 
+import copy
 import datetime
 import os
 import re
@@ -49,6 +50,11 @@ class BugRow:
     bug_id: str
     status: str
     evidence: str = ""  # the assertion/evidence recorded when the bug was opened
+    # False when this row reached the TC through another TC's Notes ("ALSO FAILS: TC-…"):
+    # one defect often fails several TCs while only one of them carries the tracker row.
+    # Such a row is reported as KNOWN OPEN for the extra TC, but never RESOLVED by it —
+    # the bug's own TC is what decides whether it still reproduces.
+    primary: bool = True
 
 
 @dataclass
@@ -258,8 +264,17 @@ def _feature_from_tc_string(tc_string: str) -> str:
     return m.group(1) if m else ""
 
 
-def load_tracker(path: Path) -> dict[int, BugRow]:
-    """Return ``{tc_id: BugRow}`` keyed by Test Case ID (empty if no file/sheet)."""
+def load_tracker(path: Path) -> dict[int, list[BugRow]]:
+    """Return ``{tc_id: [BugRow, …]}`` keyed by Test Case ID (empty if no file/sheet).
+
+    A LIST per TC, in sheet order: one test case legitimately carries several bugs, because
+    one bug is one distinct failure. TC 2061602 holds three open at once — BUG-API-033
+    (provisioning never completes), BUG-API-043 (billingCycle) and BUG-API-050
+    (PARTNER_NOT_ACTIVE). This used to store a single row per TC, so the last row in the
+    sheet silently overwrote the earlier ones and triage could never report them: of those
+    three, only BUG-API-050 was ever mentioned. Four TCs were affected at once
+    (2061602, 2060239, 2060808, 2061510).
+    """
     if not path.exists():
         return {}
     import openpyxl
@@ -271,20 +286,128 @@ def load_tracker(path: Path) -> dict[int, BugRow]:
     hdr = {str(c.value).strip().lower(): i for i, c in enumerate(ws[1], 1) if c.value}
     ci_bug, ci_tc, ci_st = hdr.get("bug id"), hdr.get("test case id"), hdr.get("status")
     ci_ev = hdr.get("evidence / assertion") or hdr.get("summary")
-    out: dict[int, BugRow] = {}
+    ci_notes = hdr.get("notes")
+    out: dict[int, list[BugRow]] = {}
     if not (ci_bug and ci_tc and ci_st):
         return out
     for row in ws.iter_rows(min_row=2):
         tc = _tc_int(str(row[ci_tc - 1].value or ""))
         if tc is None:
             continue
-        out[tc] = BugRow(
+        bug = BugRow(
             tc_id=tc,
             bug_id=str(row[ci_bug - 1].value or "").strip(),
             status=str(row[ci_st - 1].value or "").strip(),
             evidence=(str(row[ci_ev - 1].value or "").strip() if ci_ev else ""),
         )
+        out.setdefault(tc, []).append(bug)
+        notes = str(row[ci_notes - 1].value or "") if ci_notes else ""
+        # Only while the bug is OPEN. A closed bug's "ALSO FAILS" is history: if the extra
+        # TC still fails, that is a NEW finding and must not be reported as a known open one
+        # (BUG-UI-013 was closed as not-a-bug yet still covered TC-12060515 this way).
+        extras = _also_fails(notes) - {tc} if not _is_closed(bug.status) else set()
+        for extra in extras:
+            # The extra TC's recorded cause is its own ALSO FAILS segment, not the bug's
+            # Evidence (that is the other TC's assertion).
+            out.setdefault(extra, []).append(
+                BugRow(
+                    extra,
+                    bug.bug_id,
+                    bug.status,
+                    _also_fails_note(notes, extra),
+                    primary=False,
+                )
+            )
     return out
+
+
+# TC ids named in a bug's Notes, e.g. "ALSO FAILS: TC-2061405 (PARTNER_API_PARTNER_TEAM_005)".
+# An explicit human statement that one defect fails several TCs — far safer than inferring it
+# from wording: BUG-API-045's cause scored only 0.33 against TC-2061405's own assertion, close
+# enough to the noise floor (0.04) that any threshold would be a guess.
+# Only the TCs LISTED right after the marker count ("ALSO FAILS: TC-1 (…), TC-2 and TC-3"):
+# any other TC id in the Notes is prose ("not the same as TC-x", "first seen on TC-y") and
+# must not make that TC a secondary owner of the bug.
+_ALSO_FAILS_HEAD_RE = re.compile(r"ALSO FAILS:\s*", re.IGNORECASE)
+_LISTED_TC_RE = re.compile(
+    r"TC[-\s]?(\d{7,8})\b(?:\s*\([^)]*\))?\s*(?:,|;|/|&|\+|\band\b)?\s*", re.IGNORECASE
+)
+
+
+def _also_fails(notes: str) -> set[int]:
+    notes = notes or ""
+    out: set[int] = set()
+    for head in _ALSO_FAILS_HEAD_RE.finditer(notes):
+        pos = head.end()
+        while m := _LISTED_TC_RE.match(notes, pos):
+            out.add(int(m.group(1)))
+            pos = m.end()
+    return out
+
+
+_SEGMENT_END_RE = re.compile(r" \| |ALSO FAILS", re.IGNORECASE)
+
+
+def _also_fails_note(notes: str, tc: int) -> str:
+    """What the Notes say about *tc* after ``ALSO FAILS: … TC-<tc>`` — its OWN recorded cause.
+
+    The bug's Evidence is the assertion of the TC the row is filed against, so it cannot tell
+    whether *tc* still fails for that defect. This segment can: it runs from the TC id to the
+    next ``" | "`` section or ``ALSO FAILS``. Write the raw assertion after ``" -- "`` in it,
+    like the Evidence column. ``""`` when the segment says nothing (``"ALSO FAILS: TC-x."``).
+    """
+    m = re.search(rf"ALSO FAILS:[^|]*?\bTC[-\s]?{tc}\b", notes or "", re.IGNORECASE)
+    if not m:
+        return ""
+    rest = notes[m.end() :]
+    end = _SEGMENT_END_RE.search(rest)
+    segment = (rest[: end.start()] if end else rest).strip(" \t\n.,;:—-")
+    return segment if re.search(r"\w", segment) else ""
+
+
+def open_rows(rows: list[BugRow] | None) -> list[BugRow]:
+    """The still-open bugs among ``rows`` (sheet order preserved)."""
+    return [r for r in (rows or []) if not _is_closed(r.status)]
+
+
+def _cause_score(old_evidence: str, new_evidence: str) -> float:
+    """How well a recorded cause matches this failure, 0..1 — for RANKING, not deciding.
+
+    Several bugs of one TC can all pass ``_same_cause`` (they describe neighbouring steps of
+    the same endpoint), so "the first match" is not good enough: on 2026-10-16 a
+    PARTNER_NOT_ACTIVE failure matched both BUG-API-043 (billingCycle) and BUG-API-050
+    (its own cause). Jaccard separates them — 0.29 vs 0.67 — because it also penalises the
+    words a candidate has that the failure does not.
+    """
+    if not old_evidence:
+        return 0.0
+    old_sig = _sig(old_evidence)
+    if old_sig == _sig(new_evidence) and _sig_has_content(old_sig):
+        return 1.0
+    old, new = _cause_tokens(old_evidence), _cause_tokens(new_evidence)
+    union = old | new
+    return len(old & new) / len(union) if union else 0.0
+
+
+def pick_row(rows: list[BugRow] | None, evidence: str) -> BugRow | None:
+    """The bug among ``rows`` that THIS failure belongs to, or None when the TC has none.
+
+    A TC with several bugs needs the one whose recorded cause matches what failed now —
+    naming any other one sends the reader after the wrong defect. Preference order:
+    the BEST-matching open bug, then any open bug (so a new cause is still reported against
+    something tracked), then the best-matching closed one (a reopen).
+    """
+    rows = rows or []
+    opens = open_rows(rows)
+    matches = [r for r in opens if r.evidence and _same_cause(r.evidence, evidence)]
+    if matches:
+        return max(matches, key=lambda r: _cause_score(r.evidence, evidence))
+    if opens:
+        return opens[0]
+    closed = [r for r in rows if r.evidence and _same_cause(r.evidence, evidence)]
+    if closed:
+        return max(closed, key=lambda r: _cause_score(r.evidence, evidence))
+    return rows[0] if rows else None
 
 
 # ── Section-aware Bug IDs ─────────────────────────────────────────────────────
@@ -373,7 +496,46 @@ def _last_bug_row(ws, start: int, end: int) -> int:
     return last
 
 
+def _match_neighbour_style(ws, idx: int) -> None:
+    """Give a new row the look of the nearest bug row above it (fonts, wrap, height).
+
+    A bare inserted row keeps Excel defaults, so on 2026-11-04 hand- and auto-added rows
+    opened taller or aligned differently from the rest; the sheet is one-line rows.
+    """
+    src = next(
+        (r for r in range(idx - 1, 0, -1) if str(ws.cell(r, 1).value or "").startswith("BUG-")),
+        None,
+    )
+    if src is None:
+        return
+    for c in range(1, ws.max_column + 1):
+        cell, ref = ws.cell(idx, c), ws.cell(src, c)
+        cell.font, cell.fill = copy.copy(ref.font), copy.copy(ref.fill)
+        cell.border, cell.alignment = copy.copy(ref.border), copy.copy(ref.alignment)
+        cell.number_format = ref.number_format
+    ws.row_dimensions[idx].height = ws.row_dimensions[src].height
+
+
+def _even_bug_row_heights(ws) -> None:
+    """Give every bug row the height of the first one.
+
+    openpyxl's ``insert_rows`` moves the cells but NOT the row heights, so each insert
+    leaves the heights one row out of step and the last rows with none — a viewer then
+    auto-fits their wrapped text into tall rows (seen 2026-11-04 after 7 inserts).
+    """
+    bug_rows = [
+        r for r in range(1, ws.max_row + 1) if str(ws.cell(r, 1).value or "").startswith("BUG-")
+    ]
+    height = next(
+        (ws.row_dimensions[r].height for r in bug_rows if ws.row_dimensions[r].height), None
+    )
+    if height:
+        for r in bug_rows:
+            ws.row_dimensions[r].height = height
+
+
 def _write_row(ws, idx: int, row: dict, hdr: dict[str, int]) -> None:
+    _match_neighbour_style(ws, idx)
     for key, val in row.items():
         if key.startswith("_") or key not in hdr:  # skip transient hints (_section, …)
             continue
@@ -414,6 +576,7 @@ def _append_rows(path: Path, rows: list[dict]) -> int:
     for row in (r for r in rows if r.get("_section") not in _SECTIONS):
         _write_row(ws, ws.max_row + 1, row, hdr)
         written += 1
+    _even_bug_row_heights(ws)
     wb.save(path)
     return written
 
@@ -462,7 +625,7 @@ def reconcile(
     # Each candidate carries the failing TC's OWN evidence. A group's `evidence` is
     # just its first member's; judging the other members by it compares a bug against
     # someone else's assertion (and so reports a bogus SIGNATURE CHANGED / KNOWN OPEN).
-    candidates: list[tuple[int, object, BugRow | None, str]] = []
+    candidates: list[tuple[int, object, str]] = []
     for g in groups:
         if getattr(g, "category", "") != "app_bug":
             continue  # only real defects (API + UI) — skip env/flaky/deploy noise
@@ -473,14 +636,10 @@ def reconcile(
             if (n := _tc_int(tc)) is not None
         }
         tcs_int = [n for tc in getattr(g, "tcs", []) if (n := _tc_int(tc)) is not None]
-        covering = next(
-            (existing[n] for n in tcs_int if n in existing and not _is_closed(existing[n].status)),
-            None,
-        )
         for n in tcs_int:
             if n not in seen:
                 seen.add(n)
-                candidates.append((n, g, covering, ev_by_tc.get(n) or group_ev))
+                candidates.append((n, g, ev_by_tc.get(n) or group_ev))
 
     reg = _registry_lookup()
     # Per-section running sequence (API / UI numbered independently).
@@ -533,28 +692,49 @@ def reconcile(
             n = _tc_int(tc)
             if n is None or n == tc_id:
                 continue
-            r = existing.get(n)
-            if (
-                r
-                and not _is_closed(r.status)
-                and r.evidence
-                and _same_cause(r.evidence, new_evidence)
-            ):
-                return r
+            for r in open_rows(existing.get(n)):
+                if r.evidence and _same_cause(r.evidence, new_evidence):
+                    return r
         return None
 
-    for tc_id, g, covering, cur_ev_full in sorted(candidates, key=lambda c: c[0]):
-        row = existing.get(tc_id)
-        # Prefer the co-grouped bug whose recorded cause actually matches this failure;
-        # fall back to the group's first open bug only when none does.
+    for tc_id, g, cur_ev_full in sorted(candidates, key=lambda c: c[0]):
+        # The TC may carry several bugs; take the one this failure belongs to.
+        row = pick_row(existing.get(tc_id), cur_ev_full)
+        # A co-grouped bug covers this TC only when its RECORDED CAUSE matches what failed
+        # now. There used to be a fallback to "the group's first open bug", which is a
+        # guess: signature groups are built on a normalised signature, so a group can hold
+        # unrelated failures (the win group held a dotted-tenantDomain 400 and a plan 404
+        # next to the billingCycle bug, and both were reported under it, 2026-10-16).
+        # Unmatched now means unmatched — it is reported as a finding of its own.
         twin = _cause_twin(tc_id, g, cur_ev_full)
-        covering = twin or covering
+        covering = twin
         # Signatures are compared on the UNTRUNCATED evidence: `_sig` already caps its
         # own output, and pre-clipping the input changes the signature (a cut inside a
         # quoted JSON value), which would report the SAME failure as "signature changed".
         # The clipped copy is only for storing/displaying.
         cur_ev = cur_ev_full[:_EVIDENCE_CHARS]
-        if row is None and covering is not None:
+        if row is not None and not row.primary:
+            # This TC is covered through another TC's Notes. Its recorded cause is its own
+            # ALSO FAILS segment (load_tracker), never the bug's Evidence — that is the OTHER
+            # TC's assertion and differs by construction. Only a match is KNOWN OPEN: taking
+            # every failure as known hid any NEW defect on this TC while the bug stayed open.
+            # A segment that says nothing (blank) still counts as a match (_same_cause).
+            if _same_cause(row.evidence, cur_ev_full):
+                res.known_open.append(row)
+            else:
+                res.changed.append(
+                    {
+                        "tc_id": tc_id,
+                        "bug_id": row.bug_id,
+                        "status": row.status,
+                        "old_evidence": row.evidence,
+                        "new_evidence": cur_ev,
+                        "via_also_fails": True,
+                        "cause_of": twin.bug_id if twin else "",
+                        "cause_of_tc": twin.tc_id if twin else 0,
+                    }
+                )
+        elif row is None and covering is not None:
             # Untracked TC, but a co-grouped TC is an open tracked bug (same signature)
             # → covered by that bug. Report KNOWN OPEN under it, don't append a duplicate.
             res.known_open.append(
@@ -562,6 +742,17 @@ def reconcile(
             )
         elif row is None:
             entry = _build_entry(tc_id, cur_ev_full)
+            # Name the open bugs this TC was grouped with. They do NOT match this cause —
+            # that is why a new one is proposed — but the reader should see them before
+            # deciding whether this really is a separate defect.
+            entry["_group_bugs"] = sorted(
+                {
+                    r.bug_id
+                    for tc in getattr(g, "tcs", [])
+                    if (n := _tc_int(tc)) is not None and n != tc_id
+                    for r in open_rows(existing.get(n))
+                }
+            )
             res.new.append(entry)
             to_append.append(entry)
         elif _is_closed(row.status) and covering is not None:
@@ -618,9 +809,10 @@ def reconcile(
     for tc_id in sorted(passed_tc_ids or ()):
         if tc_id in seen:
             continue
-        row = existing.get(tc_id)
-        if row is not None and not _is_closed(row.status):
-            res.resolved.append(row)
+        # Every open bug of a passing TC is resolvable, not just the first — but only the
+        # rows FILED against it: a bug reached through another TC's Notes still reproduces
+        # on its own TC, and closing it because a secondary TC passed would be wrong.
+        res.resolved.extend(r for r in open_rows(existing.get(tc_id)) if r.primary)
 
     if to_append and allow_write:
         res.written = _append_rows(tracker_path, to_append)
@@ -644,18 +836,31 @@ def render(res: Reconciliation) -> str:
         distinct = e.get("_distinct_from")
         extra = f"; NEW defect, different from closed {distinct}" if distinct else ""
         lines.append(f"  🆕 NEW         {e['Bug ID']}  (TC-{e['Test Case ID']}) — {tag}{extra}")
+        if e.get("_group_bugs"):
+            lines.append(
+                f"       ↳ grouped with {', '.join(e['_group_bugs'])}, but none of them records "
+                "this cause — check it really is a separate defect"
+            )
     for r in sorted(res.reopen, key=lambda r: r.bug_id):
         lines.append(
             f"  ⚠  REOPEN      {r.bug_id}  (TC-{r.tc_id}) — CLOSED but the SAME failure is "
             f"back → reopen"
         )
     for c in sorted(res.changed, key=lambda c: c["bug_id"]):
-        lines.append(
-            f"  ⚠  SIGNATURE CHANGED  {c['bug_id']}  (TC-{c['tc_id']}) — still failing, but with "
-            "a DIFFERENT signature than its recorded cause → the original cause looks FIXED and a "
-            "NEW defect is now failing this TC. Review: close the old bug if fixed + log the new "
-            "cause (1 bug per distinct failure)."
-        )
+        if c.get("via_also_fails"):
+            lines.append(
+                f"  ⚠  SIGNATURE CHANGED  {c['bug_id']}  (TC-{c['tc_id']}, via ALSO FAILS) — "
+                "fails, but NOT the way its ALSO FAILS note records → a NEW defect may be "
+                "failing this TC. Review: if it is the same defect, put the raw assertion "
+                "after ' -- ' in the note; if not, log the new cause (1 bug per distinct failure)."
+            )
+        else:
+            lines.append(
+                f"  ⚠  SIGNATURE CHANGED  {c['bug_id']}  (TC-{c['tc_id']}) — still failing, but "
+                "with a DIFFERENT signature than its recorded cause → the original cause looks "
+                "FIXED and a NEW defect is now failing this TC. Review: close the old bug if "
+                "fixed + log the new cause (1 bug per distinct failure)."
+            )
         if c.get("old_evidence"):
             lines.append(f"       was: {str(c['old_evidence'])[:140]}")
         lines.append(f"       now: {str(c['new_evidence'])[:140]}")

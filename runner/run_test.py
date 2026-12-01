@@ -24,7 +24,6 @@ Examples:
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -59,12 +58,6 @@ DEFAULT_SKIP_IDS: list[str] = []
 # Set True to export results to a timestamped copy of Partner_Platform_Test_Plan.xlsx
 # after every run.  Override from the CLI with --no-excel-report to skip for one run.
 REPORT_EXCEL: bool = True
-
-# Set True to build test data from config/blazeup/test_data.yaml (a real person /
-# company — mails land in a real inbox) instead of random Faker data. Every record still
-# gets a per-run suffix, so repeated runs never collide. Override from the CLI with
-# --real-data / --no-real-data for one run. Keep False for CI.
-REAL_TEST_DATA: bool = False
 
 # Set True to run AI failure triage automatically when a run has failures,
 # writing ai_triage.md into the result dir. Provider/model come from settings
@@ -158,6 +151,13 @@ def _filter_to_registry(ids: list[int]) -> list[int]:
     return [tc_id for tc_id in ids if tc_id in TC_REGISTRY]
 
 
+# Markers a TC must be asked for BY NAME to run: `e2e` journeys provision a real tenant on
+# the shared partner account each run, so no bulk selection (all / --module / --type / a
+# different --marker / smoke / regression) may pull them in. --execute <id> and
+# --marker e2e still select them.
+_OPT_IN_MARKERS = ("e2e",)
+
+
 def resolve_base_ids(args: argparse.Namespace) -> list[int]:
     """Resolve the initial list of TC IDs from mode/execute/module/type/marker args."""
 
@@ -165,6 +165,16 @@ def resolve_base_ids(args: argparse.Namespace) -> list[int]:
     if args.execute:
         return _filter_to_registry(parse_tc_range(args.execute))
 
+    opt_out = {
+        tc.tc_id
+        for tc in TC_REGISTRY.values()
+        if set(tc.markers) & set(_OPT_IN_MARKERS) and args.marker not in tc.markers
+    }
+    return [tc_id for tc_id in _resolve_selection(args) if tc_id not in opt_out]
+
+
+def _resolve_selection(args: argparse.Namespace) -> list[int]:
+    """The mode / module / type / marker selection, before opt-in markers are removed."""
     mode = args.mode
 
     if mode == "regression":
@@ -206,7 +216,10 @@ _PARTNER_PORTAL_SECTIONS = (
     "COMMISSIONS",
     "DASHBOARD",
     "PARTNER_TEAM",
+    "MY_CLIENTS",
 )
+# UI sections that drive BOTH origins in one TC (partner portal + SA dashboard).
+_BOTH_ORIGIN_SECTIONS = ("E2E_REFERRAL", "E2E_RESELLER", "SECURITY_COMPLIANCE")
 
 
 def _preflight_for(tc_ids: list[int]) -> tuple[bool, list[str]]:
@@ -229,7 +242,11 @@ def _preflight_for(tc_ids: list[int]) -> tuple[bool, list[str]]:
     for tc in ui_tcs:
         # tc_string looks like PARTNER_UI_MY_PIPELINE_001 -> section = MY_PIPELINE
         on_portal = any(f"_UI_{s}_" in tc.tc_string for s in _PARTNER_PORTAL_SECTIONS)
-        if on_portal and settings.partner_base_url:
+        if any(f"_UI_{s}_" in tc.tc_string for s in _BOTH_ORIGIN_SECTIONS):
+            if settings.partner_base_url:
+                origins["Partner portal"] = str(settings.partner_base_url)
+            origins["SA dashboard"] = str(settings.admin_base_url)
+        elif on_portal and settings.partner_base_url:
             origins["Partner portal"] = str(settings.partner_base_url)
         elif not on_portal:
             origins["SA dashboard"] = str(settings.admin_base_url)
@@ -410,14 +427,6 @@ def main() -> int:
         f"(default: {REPORT_AI_TRIAGE}). Use --no-ai-triage to skip for one run.",
     )
     out.add_argument(
-        "--real-data",
-        action=argparse.BooleanOptionalAction,
-        default=REAL_TEST_DATA,
-        dest="real_data",
-        help=f"Build test data from config/blazeup/test_data.yaml instead of random data "
-        f"(default: {REAL_TEST_DATA}). Use --real-data / --no-real-data for one run.",
-    )
-    out.add_argument(
         "--debug-log", action="store_true", help="Write DEBUG-level logs to the run log file."
     )
     out.add_argument(
@@ -504,16 +513,6 @@ def main() -> int:
         # one fail fast by themselves (measured: 21 blocked TCs = 10.8s in total).
         if abort:
             return EXIT_ENV_DOWN
-
-    # ── Test-data profile ───────────────────────────────────────────────────
-    # Exported (not passed as an argument): pytest runs in a subprocess that inherits
-    # os.environ, and utils.data_factory reads it there. Always set — explicitly
-    # "random" too — so a value left in the parent shell cannot leak into a run.
-    from utils.data_factory import TEST_DATA_PROFILE_ENV
-
-    os.environ[TEST_DATA_PROFILE_ENV] = "real" if args.real_data else "random"
-    if args.real_data:
-        print("Test data : REAL (config/blazeup/test_data.yaml, unique suffix per record)")
 
     # ── Execute ─────────────────────────────────────────────────────────────
     if repeat > 1:

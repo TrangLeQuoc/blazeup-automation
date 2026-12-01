@@ -7,16 +7,7 @@ a domain nobody registered. The same profile also never sent ``adminPhoneNumber`
 the win requires — the win would keep failing even after BUG-API-043 is fixed.
 """
 
-import pytest
-
-from utils import data_factory
 from utils.data_factory import make_win_intake
-
-
-@pytest.fixture(autouse=True)
-def _random_profile(monkeypatch):
-    # The bug lived in the DEFAULT profile; never let a local --real-data env leak in.
-    monkeypatch.setattr(data_factory, "real_data_enabled", lambda: False)
 
 
 def test_a_passed_tenant_domain_is_used_as_is():

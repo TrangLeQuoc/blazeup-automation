@@ -29,53 +29,64 @@ async def test_partner_api_audit_log_001(sa_partners_client):
     returns only matching entries.
     """
     limit = 5
-    async with async_step(f"[1/4] GET /v1/sa/audit-logs (page=1, limit={limit})"):
+    async with async_step(f"[1/4] GET /v1/sa/audit-logs (page=1, limit={limit})") as s:
         resp = await sa_partners_client.list_audit_logs(limit=limit, page=1)
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert isinstance(resp.data, list), "`data` must be a list"
-        assert resp.total is not None and resp.total >= 0, "`total` must be a non-negative integer"
-        assert resp.message, "`message` should be present"
-        logger.info("CHECK envelope → OK (total={}, returned={})", resp.total, len(resp.data))
-
-    async with async_step("[2/4] Verify pagination (page size <= limit)"):
-        assert len(resp.data) <= limit, (
-            f"page size {len(resp.data)} must not exceed requested limit {limit}"
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("data", "<list>", type(resp.data).__name__, ok=isinstance(resp.data, list))
+        s.check(
+            "total", "<non-negative int>", resp.total, ok=resp.total is not None and resp.total >= 0
         )
-        logger.info("CHECK pagination → OK ({} <= {})", len(resp.data), limit)
+        s.check("message", "<present>", resp.message, ok=bool(resp.message))
+
+    async with async_step("[2/4] Verify pagination (page size <= limit)") as s:
+        s.check("page size", f"<= limit {limit}", len(resp.data), ok=len(resp.data) <= limit)
 
     if not resp.data:
-        logger.warning("CHECK schema/filter — SKIPPED: audit log is empty on this environment")
+        logger.warning("schema/filter SKIPPED: audit log is empty on this environment")
         logger.info("RESULT: audit-log list contract verified (empty dataset)")
         return
 
-    async with async_step("[3/4] Verify each entry's schema + no sensitive field leaked"):
+    async with async_step("[3/4] Verify each entry's schema + no sensitive field leaked") as s:
+        bad: list[str] = []
         for e in resp.data:
-            assert isinstance(e, dict) and e, "each entry must be a non-empty object"
-            assert e.get("_id") or e.get("id"), "entry must carry an id"
-            assert isinstance(e.get("action"), str) and e.get("action"), (
-                "action must be a non-empty string"
-            )
-            assert isinstance(e.get("category"), str) and e.get("category"), (
-                "category must be a non-empty string"
-            )
-            assert isinstance(e.get("severity"), str) and e.get("severity"), (
-                "severity must be a non-empty string"
-            )
-            assert e.get("createdAt"), "entry must carry createdAt"
-            assert isinstance(e.get("actor"), dict), "actor must be an object"
-            assert isinstance(e.get("resource"), dict), "resource must be an object"
-            leaked = [k for k in e if any(s in str(k).lower() for s in _SENSITIVE)]
-            assert not leaked, f"audit entry must not expose sensitive keys: {leaked}"
-        logger.info("CHECK schema → OK ({} entries well-formed, no sensitive leak)", len(resp.data))
+            eid = e.get("_id") or e.get("id") if isinstance(e, dict) else None
+            problems = []
+            if not (isinstance(e, dict) and e):
+                problems.append("not a non-empty object")
+            else:
+                if not eid:
+                    problems.append("no id")
+                for f in ("action", "category", "severity"):
+                    if not (isinstance(e.get(f), str) and e.get(f)):
+                        problems.append(f"{f} not a non-empty string")
+                if not e.get("createdAt"):
+                    problems.append("no createdAt")
+                for f in ("actor", "resource"):
+                    if not isinstance(e.get(f), dict):
+                        problems.append(f"{f} not an object")
+                leaked = [k for k in e if any(w in str(k).lower() for w in _SENSITIVE)]
+                if leaked:
+                    problems.append(f"sensitive keys {leaked}")
+            if problems:
+                bad.append(f"{eid}: {', '.join(problems)}")
+        s.check(
+            f"{len(resp.data)} entries",
+            "<all well-formed, no sensitive key>",
+            bad or "<all ok>",
+            ok=not bad,
+        )
 
-    async with async_step("[4/4] Verify a category filter returns only matching entries"):
+    async with async_step("[4/4] Verify a category filter returns only matching entries") as s:
         category = resp.data[0].get("category")
         filtered = await sa_partners_client.list_audit_logs(limit=10, category=category)
-        assert filtered.status_code == 200, "filtered list must return 200"
-        assert all(x.get("category") == category for x in filtered.data), (
-            f"category filter must return only '{category}' entries"
+        s.check("body statusCode (filtered)", 200, filtered.status_code)
+        other = [x.get("category") for x in filtered.data if x.get("category") != category]
+        s.check(
+            f"rows with category={category!r} ({len(filtered.data)})",
+            "<all matching>",
+            other or "<all matching>",
+            ok=not other,
         )
-        logger.info("CHECK filter → OK (category='{}' → {} matching)", category, len(filtered.data))
 
     logger.info("RESULT: audit-log list verified (total={}, paginated, filterable)", resp.total)
 
@@ -107,26 +118,26 @@ async def test_partner_api_audit_log_005(sa_partners_client):
     total_steps = len(cases) + 1
     gaps: list[str] = []
     for idx, (label, params, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{total_steps}] Reject invalid list: {label}", soft=gaps):
+        async with async_step(
+            f"[{idx}/{total_steps}] Reject invalid list: {label}", soft=gaps
+        ) as s:
             r = await sa_partners_client.raw_list_audit_logs(expected_status=None, **params)
             msg = str(r.json().get("message") or "")
-            if 400 <= r.status_code < 500 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     async with async_step(
         f"[{total_steps}/{total_steps}] Empty-but-valid range is graceful", soft=gaps
-    ):
+    ) as s:
         r = await sa_partners_client.raw_list_audit_logs(
             limit=5, dateFrom="2026-12-31", dateTo="2026-01-01"
         )
-        if r.status_code < 500:
-            logger.info("CHECK dateFrom>dateTo → OK (graceful {}, no 5xx)", r.status_code)
-        else:
-            gaps.append(f"dateFrom>dateTo: status={r.status_code}")
-            logger.error("CHECK dateFrom>dateTo → FAIL (5xx {})", r.status_code)
+        s.check(
+            "HTTP status (dateFrom > dateTo)",
+            "< 500 (graceful)",
+            r.status_code,
+            ok=r.status_code < 500,
+        )
 
     assert not gaps, "audit-log list negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all invalid audit-log list attempts rejected (4xx, never 5xx)")
@@ -147,33 +158,40 @@ async def test_partner_api_audit_log_002(sa_partners_client):
     """
     counters = ("totalEvents24h", "criticalEvents24h", "warnings24h", "uniqueActors24h")
 
-    async with async_step("[1/3] GET /v1/sa/audit-logs/stats"):
+    async with async_step("[1/3] GET /v1/sa/audit-logs/stats") as s:
         resp = await sa_partners_client.get_audit_log_stats()
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should be present"
-        assert isinstance(resp.data, dict) and resp.data, "`data` must be a non-empty object"
-        logger.info("CHECK envelope → OK (data keys={})", sorted(resp.data))
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("message", "<present>", resp.message, ok=bool(resp.message))
+        s.check(
+            "data",
+            "<non-empty object>",
+            sorted(resp.data) if isinstance(resp.data, dict) else type(resp.data).__name__,
+            ok=isinstance(resp.data, dict) and bool(resp.data),
+        )
 
-    async with async_step("[2/3] Verify KPI fields present with correct types"):
+    async with async_step("[2/3] Verify KPI fields present with correct types") as s:
         d = resp.data
         for f in counters:
             v = d.get(f)
-            assert isinstance(v, int) and not isinstance(v, bool), f"{f} must be an int, got {v!r}"
-            assert v >= 0, f"{f} must be non-negative, got {v}"
+            s.check(
+                f,
+                "<non-negative int>",
+                v,
+                ok=isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+            )
         pct = d.get("chainIntegrityPct")
-        assert isinstance(pct, (int, float)) and not isinstance(pct, bool), (
-            f"chainIntegrityPct must be numeric, got {pct!r}"
+        s.check(
+            "chainIntegrityPct",
+            "number in 0..100",
+            pct,
+            ok=isinstance(pct, (int, float)) and not isinstance(pct, bool) and 0 <= pct <= 100,
         )
-        assert 0 <= pct <= 100, f"chainIntegrityPct must be a 0..100 percentage, got {pct}"
-        logger.info("CHECK fields → OK (counters ints ≥0, chainIntegrityPct={} in 0..100)", pct)
 
-    async with async_step("[3/3] Verify the counters are internally consistent"):
+    async with async_step("[3/3] Verify the counters are internally consistent") as s:
         d = resp.data
         total = d["totalEvents24h"]
-        assert d["criticalEvents24h"] <= total, "critical 24h cannot exceed total 24h"
-        assert d["warnings24h"] <= total, "warnings 24h cannot exceed total 24h"
-        assert d["uniqueActors24h"] <= total, "unique actors 24h cannot exceed total events 24h"
-        logger.info("CHECK consistency → OK (critical/warnings/actors ≤ total={})", total)
+        for f in ("criticalEvents24h", "warnings24h", "uniqueActors24h"):
+            s.check(f, f"<= totalEvents24h ({total})", d[f], ok=d[f] <= total)
 
     logger.info("RESULT: audit-log stats verified ({} events in 24h)", resp.data["totalEvents24h"])
 
@@ -189,38 +207,39 @@ async def test_partner_api_audit_log_003(sa_partners_client):
     with an audit-column header, and no ``format`` defaults to CSV. The export is
     capped at 10000 rows.
     """
-    async with async_step("[1/3] Export as JSON"):
+    async with async_step("[1/3] Export as JSON") as s:
         r = await sa_partners_client.export_audit_logs(format="json")
-        assert r.status_code == 200, f"expected 200, got {r.status_code}"
-        assert "application/json" in r.headers.get("content-type", "").lower(), (
-            "JSON export must be application/json"
-        )
+        ctype = r.headers.get("content-type", "").lower()
+        s.check("HTTP status", 200, r.status_code)
+        s.check("content-type", "application/json", ctype, ok="application/json" in ctype)
         rows = r.json()
-        assert isinstance(rows, list), "JSON export body must be a list"
-        assert len(rows) <= 10000, f"export must respect the 10000-row cap, got {len(rows)}"
+        s.check("body", "<list>", type(rows).__name__, ok=isinstance(rows, list))
+        assert isinstance(rows, list), "JSON export body must be a list"  # measured below
+        s.check("rows", "<= 10000 (export cap)", len(rows), ok=len(rows) <= 10000)
         if rows:
-            for f in ("_id", "action", "category", "severity", "createdAt"):
-                assert f in rows[0], f"export row must include {f}"
-        logger.info("CHECK json → OK ({} rows, <=10000)", len(rows))
+            missing = [
+                f
+                for f in ("_id", "action", "category", "severity", "createdAt")
+                if f not in rows[0]
+            ]
+            s.check("row fields", "<all present>", missing or "<all present>", ok=not missing)
 
-    async with async_step("[2/3] Export as CSV"):
+    async with async_step("[2/3] Export as CSV") as s:
         r = await sa_partners_client.export_audit_logs(format="csv")
-        assert r.status_code == 200, f"expected 200, got {r.status_code}"
-        assert "text/csv" in r.headers.get("content-type", "").lower(), (
-            "CSV export must be text/csv"
-        )
+        ctype = r.headers.get("content-type", "").lower()
+        s.check("HTTP status", 200, r.status_code)
+        s.check("content-type", "text/csv", ctype, ok="text/csv" in ctype)
         header = r.text.splitlines()[0] if r.text else ""
-        for col in ("_id", "createdAt", "category", "severity", "action"):
-            assert col in header, f"CSV header must include {col}"
-        logger.info("CHECK csv → OK (header carries audit columns)")
+        missing = [
+            c for c in ("_id", "createdAt", "category", "severity", "action") if c not in header
+        ]
+        s.check("CSV header columns", "<all present>", missing or "<all present>", ok=not missing)
 
-    async with async_step("[3/3] No format defaults to CSV"):
+    async with async_step("[3/3] No format defaults to CSV") as s:
         r = await sa_partners_client.export_audit_logs()
-        assert r.status_code == 200, f"expected 200, got {r.status_code}"
-        assert "text/csv" in r.headers.get("content-type", "").lower(), (
-            "default export should be CSV"
-        )
-        logger.info("CHECK default → OK (defaults to CSV)")
+        ctype = r.headers.get("content-type", "").lower()
+        s.check("HTTP status", 200, r.status_code)
+        s.check("content-type (no format)", "text/csv", ctype, ok="text/csv" in ctype)
 
     logger.info("RESULT: audit-log export verified (json + csv, <=10000 rows)")
 
@@ -255,17 +274,14 @@ async def test_partner_api_audit_log_006(sa_partners_client):
     ]
     gaps: list[str] = []
     for idx, (label, params, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject export: {label}", soft=gaps):
+        async with async_step(f"[{idx}/{len(cases)}] Reject export: {label}", soft=gaps) as s:
             r = await sa_partners_client.export_audit_logs(expected_status=None, **params)
             try:
                 msg = str(r.json().get("message") or "")
             except ValueError:
                 msg = r.text[:120]
-            if 400 <= r.status_code < 500 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "audit-log export negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all {} invalid export attempts rejected (4xx, never 5xx)", len(cases))
@@ -281,27 +297,27 @@ async def test_partner_api_audit_log_004(sa_partners_client):
     FULL entry in ``data`` (id matches; action/category/severity/createdAt present;
     actor/resource objects), leaking no sensitive field.
     """
-    async with async_step("[1/2] Pick a real entry id from the list"):
+    async with async_step("[1/2] Pick a real entry id from the list") as s:
         listed = await sa_partners_client.list_audit_logs(limit=1)
         if not listed.data:
             pytest.skip("audit log is empty on this environment — no entry to fetch by id")
         log_id = listed.data[0].get("_id") or listed.data[0].get("id")
-        assert log_id, "list entry must carry an id"
-        logger.info("SETUP: fetching audit entry {}", log_id)
+        s.check("first entry id", "<present>", log_id, ok=bool(log_id))
+        assert log_id, "list entry must carry an id"  # step 2 fetches it
 
-    async with async_step("[2/2] GET by id returns the full entry"):
+    async with async_step("[2/2] GET by id returns the full entry") as s:
         resp = await sa_partners_client.get_audit_log(log_id)
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
         d = resp.data
-        assert isinstance(d, dict) and d, "`data` must be a non-empty object"
-        assert (d.get("_id") or d.get("id")) == log_id, "GET by id must return the same entry"
-        for f in ("action", "category", "severity", "createdAt"):
-            assert d.get(f), f"entry must include {f}"
-        assert isinstance(d.get("actor"), dict), "actor must be an object"
-        assert isinstance(d.get("resource"), dict), "resource must be an object"
-        leaked = [k for k in d if any(s in str(k).lower() for s in _SENSITIVE)]
-        assert not leaked, f"entry must not expose sensitive keys: {leaked}"
-        logger.info("CHECK by-id → OK (full entry returned, no sensitive leak)")
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("data", "<non-empty object>", type(d).__name__, ok=isinstance(d, dict) and bool(d))
+        assert isinstance(d, dict) and d, "`data` must be a non-empty object"  # read below
+        s.check("_id", log_id, d.get("_id") or d.get("id"))
+        missing = [f for f in ("action", "category", "severity", "createdAt") if not d.get(f)]
+        s.check("entry fields", "<all present>", missing or "<all present>", ok=not missing)
+        for f in ("actor", "resource"):
+            s.check(f, "<object>", type(d.get(f)).__name__, ok=isinstance(d.get(f), dict))
+        leaked = [k for k in d if any(w in str(k).lower() for w in _SENSITIVE)]
+        s.check("sensitive keys", "<none>", leaked or "<none>", ok=not leaked)
 
     logger.info("RESULT: audit entry {} retrieved by id (full detail)", log_id)
 
@@ -322,17 +338,14 @@ async def test_partner_api_audit_log_007(sa_partners_client):
     ]
     gaps: list[str] = []
     for idx, (label, log_id, expected, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject get-by-id: {label}", soft=gaps):
+        async with async_step(f"[{idx}/{len(cases)}] Reject get-by-id: {label}", soft=gaps) as s:
             r = await sa_partners_client.raw_get_audit_log(log_id)
             try:
                 msg = str(r.json().get("message") or "")
             except ValueError:
                 msg = r.text[:120]
-            if r.status_code == expected and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code} (want {expected}), msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", expected, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "audit get-by-id negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: invalid get-by-id rejected (404 ghost / 400 malformed)")

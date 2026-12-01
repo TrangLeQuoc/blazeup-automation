@@ -164,9 +164,9 @@ ADMIN_PASSWORD=your-password
 
 # ── Partner actor (only for partner-portal tests) ────────────────────────────
 PARTNER_BASE_URL=https://stgpartners.blazeup.ai
-PARTNER_EMAIL=your-partner-user@example.com
-PARTNER_PASSWORD=your-password
-PARTNER_TOTP_SECRET=                          # base32 setup key; the portal now has 2FA
+PARTNER_CHANNEL_EMAIL=your-partner-user@example.com
+PARTNER_CHANNEL_PASSWORD=your-password
+PARTNER_CHANNEL_TOTP_SECRET=                          # base32 setup key; the portal now has 2FA
 
 # ── Browser / timing ─────────────────────────────────────────────────────────
 HEADLESS=true
@@ -193,8 +193,8 @@ GEMINI_API_KEY=
 | `ADMIN_BASE_URL` | **yes** | — | SA UI origin; browser `base_url` + `Origin` header |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | no | `None` | SA login. Unset → SA tests skip as BLOCKED |
 | `PARTNER_BASE_URL` | no | `None` | Partner-portal origin. Unset → partner UI tests skip as BLOCKED |
-| `PARTNER_EMAIL` / `PARTNER_PASSWORD` | no | `None` | Partner-portal login |
-| `PARTNER_TOTP_SECRET` | no | `None` | Base32 enrolment key for the portal's 2FA step (`pyotp` generates the code). Leave empty if the account has no 2FA |
+| `PARTNER_CHANNEL_EMAIL` / `PARTNER_CHANNEL_PASSWORD` | no | `None` | Partner-portal login |
+| `PARTNER_CHANNEL_TOTP_SECRET` | no | `None` | Base32 enrolment key for the portal's 2FA step (`pyotp` generates the code). Leave empty if the account has no 2FA |
 | `HEADLESS` | no | `true` | `false` = visible browser |
 | `BROWSER` | no | `chromium` | `chromium` / `firefox` / `webkit` |
 | `SLOW_MO` | no | `0` | ms delay between Playwright actions |
@@ -888,7 +888,7 @@ Secret names match the `.env` keys 1:1 (CI writes them straight to the environme
 |--------|---------|
 | `API_BASE_URL` | shared API gateway |
 | `ADMIN_BASE_URL`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | SA UI origin + login |
-| `PARTNER_BASE_URL`, `PARTNER_EMAIL`, `PARTNER_PASSWORD` | Partner UI origin + login |
+| `PARTNER_BASE_URL`, `PARTNER_CHANNEL_EMAIL`, `PARTNER_CHANNEL_PASSWORD` | Partner UI origin + login |
 | `GROQ_API_KEY` | AI triage (Groq) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram notifications |
 

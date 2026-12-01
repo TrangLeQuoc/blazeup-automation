@@ -38,6 +38,34 @@ class PartnerLoginLocators:
         "button[type='submit']"
     )
 
+    # ── Refused login (probed 2026-10-29) ─────────────────────────────────────
+    # A refused login shows one red role="alert" box ("Invalid credentials") under Login,
+    # stays on /login and keeps the typed email. Empty fields never reach the API: the
+    # inputs are `required`, so the browser stops the submit.
+    LOGIN_ENDPOINT = "/partner/auth/login"
+    LOGIN_BUTTON_RE = r"^\s*(login|sign in)\s*$"
+    # What a login that the FE mistook for an expired session would say instead.
+    SESSION_EXPIRED_RE = r"session (has )?expired|signed out|log in again"
+
+    # ── Forgot password (same /login route, probed 2026-10-30) ────────────────
+    # "Forgot password?" swaps the form for "Reset your password": one email input,
+    # "Send temporary password" (disabled while empty) and "Back to sign in". Any email
+    # gets the same 200 + neutral sentence, so the page cannot tell who has an account.
+    FORGOT_LINK = "Forgot password?"
+    FORGOT_TITLE = "Reset your password"
+    FORGOT_SEND_RE = r"^\s*Send temporary password\s*$"
+    FORGOT_BACK = "Back to sign in"
+    FORGOT_ENDPOINT = "/partner/auth/forgot-password"
+    FORGOT_NEUTRAL_RE = r"If an account exists"
+
+    # ── Show / hide password + theme switch (probed 2026-11-02) ───────────────
+    # An eye button beside Password, named "Show password" / "Hide password", flips the
+    # input between type=password and type=text without touching the value. The theme
+    # button's name says what it will switch TO.
+    SHOW_PASSWORD = "Show password"
+    HIDE_PASSWORD = "Hide password"
+    THEME_SWITCH_NAME = {"dark": "Switch to dark mode", "light": "Switch to light mode"}
+
     ERROR_CONTAINERS = (
         "[role='alert'], "
         ".error, "

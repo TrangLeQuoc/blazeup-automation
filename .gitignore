@@ -2,8 +2,10 @@
 .env
 config/*/.env
 config/**/.env
-# real test data for --real-data (personal); the committed template is test_data.example.yaml
+# personal test-data file from the retired --real-data flag (holds a phone number) - never commit
 config/**/test_data.yaml
+# Google IAP session for stgsa saved by `python -m utils.iap_session` (a Google login) - never commit
+.auth/
 
 # -- Python
 .venv/

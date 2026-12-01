@@ -14,6 +14,7 @@ from loguru import logger
 
 from utils.data_factory import make_partner, make_partner_user
 from utils.log_helper import async_step
+from utils.partner_portal import member_without_cert
 
 # A syntactically valid Mongo ObjectId that does not exist — for ghost-FK tests.
 _GHOST_ID = "000000000000000000000000"
@@ -21,7 +22,7 @@ _GHOST_ID = "000000000000000000000000"
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_certifications_sa_002(sa_partners_client, seeded_partner):
+async def test_partner_api_certifications_sa_002(sa_partners_client, settings):
     """PARTNER_API_CERTIFICATIONS_SA_002: SA revokes a partner certification - cert becomes 'revoked'.
 
     Contract on ``DELETE /sa-partners-api/v1/sa/partner-users/{userId}/certifications/{type}``
@@ -34,42 +35,53 @@ async def test_partner_api_certifications_sa_002(sa_partners_client, seeded_part
     """
     cert_type = "sales_certified"
     async with async_step("Setup: partner + user + an active certification"):
-        partner = await seeded_partner()
-        pid = partner.partner_id
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(pid))
-        uid = invited.data.get("userId")
-        assert uid, "precondition: partner user must be invited"
+        # A fixed test member, not a fresh invitee: staging caps invites at 50 per
+        # caller per 24 h. Any active 'sales_certified' left by an earlier run is revoked first.
+        member, uid = await member_without_cert(sa_partners_client, settings, "sales_certified")
+        pid = member.partner_id
         await sa_partners_client.grant_certification(uid, certification_type=cert_type, score=90)
         logger.info("SETUP: user {} holds an active '{}' cert", uid, cert_type)
 
-    async with async_step("[1/2] Revoke the certification (with a reason)"):
+    async with async_step("[1/2] Revoke the certification (with a reason)") as s:
         resp = await sa_partners_client.revoke_certification(
             uid, cert_type, reason="QA-AUTO revoke test"
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should confirm the revoke"
-        assert resp.data.get("status") == "revoked", (
-            f"revoked cert must have status='revoked', got {resp.data.get('status')!r}"
-        )
-        logger.info("CHECK revoked → OK (200, status='revoked')")
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("message", "<confirms the revoke>", resp.message, ok=bool(resp.message))
+        s.check("status", "revoked", resp.data.get("status"))
 
     async with async_step(
         "[2/2] The cert shows as revoked in the partner's cert list (soft-revoke)"
-    ):
-        listed = await sa_partners_client.list_partner_certifications(pid)
-        same = [c for c in listed.data if c.get("certificationType") == cert_type]
-        assert same, "cert record should remain after a soft-revoke"
-        assert all(c.get("status") == "revoked" for c in same), (
-            "revoked cert must show status='revoked' (soft-revoke, not hard-removed)"
+    ) as s:
+        listed = await sa_partners_client.list_partner_certifications(
+            pid, limit=100, certificationType=cert_type
         )
-        logger.info("CHECK persisted → OK (cert status='revoked' in the list)")
+        # Shared partner + member: only THIS member's rows, and every one of them (earlier
+        # runs left revoked records too) must be revoked now.
+        same = [
+            c
+            for c in listed.data
+            if c.get("certificationType") == cert_type and c.get("userId") == uid
+        ]
+        s.check(
+            f"member's '{cert_type}' rows in list",
+            ">= 1 (kept after soft-revoke)",
+            len(same),
+            ok=bool(same),
+        )
+        s.check(
+            "status",
+            "revoked",
+            sorted({str(c.get("status")) for c in same}),
+            ok=bool(same) and all(c.get("status") == "revoked" for c in same),
+        )
 
     logger.info("RESULT: certification '{}' revoked for user {}", cert_type, uid)
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_certifications_sa_012(sa_partners_client, seeded_partner):
+async def test_partner_api_certifications_sa_012(sa_partners_client, settings):
     """PARTNER_API_CERTIFICATIONS_SA_012: revoke certification invalid input/state - rejected with the correct code.
 
     Negative counterpart of _002 (revoke). Each case has its own code + a clear message:
@@ -87,11 +99,9 @@ async def test_partner_api_certifications_sa_012(sa_partners_client, seeded_part
     returns the correct code (confirm with BE). Same root cause as the deals get-by-id gap.
     """
     async with async_step("Setup: partner + user + an active sales_certified cert"):
-        partner = await seeded_partner()
-        pid = partner.partner_id
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(pid))
-        uid = invited.data.get("userId")
-        assert uid, "precondition: partner user must be invited"
+        # A fixed test member, not a fresh invitee: staging caps invites at 50 per
+        # caller per 24 h. Any active 'sales_certified' left by an earlier run is revoked first.
+        member, uid = await member_without_cert(sa_partners_client, settings, "sales_certified")
         await sa_partners_client.grant_certification(
             uid, certification_type="sales_certified", score=90
         )
@@ -116,26 +126,17 @@ async def test_partner_api_certifications_sa_012(sa_partners_client, seeded_part
     for idx, (label, u, ct, reason, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{n_steps}] Reject revoke: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_partners_client.raw_revoke_certification(
                 u, ct, reason=reason, expected_status=None
             )
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     async with async_step(
         f"[{n_steps}/{n_steps}] Re-revoke an already-revoked cert → 404 not found", soft=gaps
-    ):
+    ) as s:
         await sa_partners_client.revoke_certification(
             uid, "sales_certified", reason="QA-AUTO first"
         )
@@ -143,13 +144,8 @@ async def test_partner_api_certifications_sa_012(sa_partners_client, seeded_part
             uid, "sales_certified", reason="QA-AUTO again", expected_status=None
         )
         msg = str(r.json().get("message") or "")
-        if r.status_code == 404 and "not found" in msg.lower():
-            logger.info("CHECK already-revoked → OK (404, no active cert to revoke)")
-        else:
-            gaps.append(f"already-revoked: expected 404, got {r.status_code}, msg={msg!r}")
-            logger.error(
-                "CHECK already-revoked → FAIL (expected 404, got {}, msg={!r})", r.status_code, msg
-            )
+        s.check("HTTP status (re-revoke)", 404, r.status_code)
+        s.check("message", "contains 'not found'", msg, ok="not found" in msg.lower())
 
     assert not gaps, (
         "revoke-cert negative gaps:\n  - "
@@ -161,7 +157,7 @@ async def test_partner_api_certifications_sa_012(sa_partners_client, seeded_part
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_certifications_sa_003(sa_partners_client, seeded_partner):
+async def test_partner_api_certifications_sa_003(sa_partners_client, settings):
     """PARTNER_API_CERTIFICATIONS_SA_003: SA lists a partner team's certifications - well-formed, filterable, scoped.
 
     Contract on ``GET /sa-partners-api/v1/sa/partners/{partnerId}/certifications``:
@@ -172,55 +168,53 @@ async def test_partner_api_certifications_sa_003(sa_partners_client, seeded_part
     """
     cert_type = "sales_certified"
     async with async_step("Setup: partner + user + an active certification"):
-        partner = await seeded_partner()
-        pid = partner.partner_id
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(pid))
-        uid = invited.data.get("userId")
-        assert uid, "precondition: partner user must be invited"
+        # A fixed test member, not a fresh invitee: staging caps invites at 50 per
+        # caller per 24 h. Any active 'sales_certified' left by an earlier run is revoked first.
+        member, uid = await member_without_cert(sa_partners_client, settings, "sales_certified")
+        pid = member.partner_id
         await sa_partners_client.grant_certification(uid, certification_type=cert_type, score=90)
-        logger.info(
-            "SETUP: partner {} + user {} with '{}'", partner.data.get("code"), uid, cert_type
-        )
+        logger.info("SETUP: partner {} + user {} with '{}'", pid, uid, cert_type)
 
-    async with async_step("[1/3] GET partner certifications"):
-        resp = await sa_partners_client.list_partner_certifications(pid, limit=20)
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert isinstance(resp.data, list), "`data` must be a list"
-        assert resp.message, "`message` should be present"
-        logger.info("CHECK envelope → OK (total={}, returned={})", resp.total, len(resp.data))
+    async with async_step("[1/3] GET partner certifications") as s:
+        resp = await sa_partners_client.list_partner_certifications(pid, limit=100)
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("data", "<list>", type(resp.data).__name__, ok=isinstance(resp.data, list))
+        s.check("message", "<present>", resp.message, ok=bool(resp.message))
 
     async with async_step(
         "[2/3] Granted cert appears with the right schema, scoped to the partner"
-    ):
+    ) as s:
         certs = resp.data
-        mine = next((c for c in certs if c.get("certificationType") == cert_type), None)
-        assert mine, "granted cert must appear in the partner's cert list"
-        assert isinstance(mine.get("status"), str) and mine.get("status"), (
-            "cert must carry a status"
+        # Shared partner + member: the cert granted above is the member's ACTIVE one.
+        mine = next(
+            (
+                c
+                for c in certs
+                if c.get("certificationType") == cert_type
+                and c.get("userId") == uid
+                and c.get("status") == "active"
+            ),
+            None,
         )
-        assert mine.get("userId"), "cert must carry a userId"
-        assert mine.get("earnedAt") and mine.get("expiresAt"), (
-            "cert must carry earnedAt + expiresAt"
-        )
-        assert all(str(c.get("partnerId")) == str(pid) for c in certs), (
-            "list must be scoped to the requested partner"
-        )
-        logger.info(
-            "CHECK cert → OK (type='{}', status='{}', scoped)", cert_type, mine.get("status")
-        )
+        s.check(f"'{cert_type}' in list", "<present>", "<present>" if mine else None, ok=bool(mine))
+        assert mine, "granted cert must appear in the partner's cert list"  # read below
+        status = mine.get("status")
+        s.check("status", "<non-empty string>", status, ok=isinstance(status, str) and bool(status))
+        for f in ("userId", "earnedAt", "expiresAt"):
+            s.check(f, "<present>", mine.get(f), ok=bool(mine.get(f)))
+        foreign = [c.get("partnerId") for c in certs if str(c.get("partnerId")) != str(pid)]
+        s.check("partnerId of every row", pid, foreign or pid, ok=not foreign)
 
-    async with async_step("[3/3] status=active filter returns only active certs"):
+    async with async_step("[3/3] status=active filter returns only active certs") as s:
         active = await sa_partners_client.list_partner_certifications(
-            pid, limit=20, status="active"
+            pid, limit=100, status="active"
         )
-        assert all(c.get("status") == "active" for c in active.data), (
-            "status=active filter must return only active certs"
-        )
-        logger.info("CHECK filter → OK (status=active → {} cert(s))", len(active.data))
+        other = [c.get("status") for c in active.data if c.get("status") != "active"]
+        s.check(f"status of {len(active.data)} row(s)", "active", other or "active", ok=not other)
 
     logger.info(
         "RESULT: partner {} cert list verified ({} cert(s))",
-        partner.data.get("code"),
+        pid,
         len(certs),
     )
 
@@ -251,44 +245,35 @@ async def test_partner_api_certifications_sa_013(sa_partners_client, seeded_part
     gaps: list[str] = []
 
     for idx, (label, params, hint) in enumerate(robustness, start=1):
-        async with async_step(f"[{idx}/{n_steps}] Reject invalid: {label}", soft=gaps):
+        async with async_step(f"[{idx}/{n_steps}] Reject invalid: {label}", soft=gaps) as s:
             r = await sa_partners_client.raw_list_partner_certifications(
                 pid, expected_status=None, **params
             )
             msg = str(r.json().get("message") or "")
-            if 400 <= r.status_code < 500 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     async with async_step(
         f"[{len(robustness) + 1}/{n_steps}] Malformed partnerId → 4xx", soft=gaps
-    ):
+    ) as s:
         r = await sa_partners_client.raw_list_partner_certifications("not-an-id", limit=5)
         msg = str(r.json().get("message") or "")
-        if 400 <= r.status_code < 500 and "invalid id" in msg.lower():
-            logger.info("CHECK malformed partnerId → OK ({})", r.status_code)
-        else:
-            gaps.append(f"malformed partnerId: status={r.status_code}, msg={msg!r}")
-            logger.error("CHECK malformed partnerId → FAIL ({}, {!r})", r.status_code, msg)
+        s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+        s.check("message", "contains 'invalid id'", msg, ok="invalid id" in msg.lower())
 
     async with async_step(
         f"[{len(robustness) + 2}/{n_steps}] Ghost partnerId → 200 empty (graceful)", soft=gaps
-    ):
+    ) as s:
         r = await sa_partners_client.raw_list_partner_certifications(_GHOST_ID, limit=5)
-        if r.status_code == 200 and len(r.json().get("data") or []) == 0:
-            logger.info("CHECK ghost partnerId → OK (200 empty)")
-        else:
-            gaps.append(f"ghost partnerId: status={r.status_code}")
-            logger.error("CHECK ghost partnerId → FAIL ({})", r.status_code)
+        s.check("HTTP status", 200, r.status_code)
+        if r.status_code == 200:
+            s.check("rows", 0, len(r.json().get("data") or []))
 
     async with async_step(
         f"[{n_steps}/{n_steps}] page=0 handled gracefully (4xx or default, never 5xx)", soft=gaps
-    ):
+    ) as s:
         r = await sa_partners_client.raw_list_partner_certifications(pid, page=0, limit=5)
-        assert r.status_code < 500, f"page=0 must not 5xx, got {r.status_code}"
-        logger.info("OBSERVE page=0 → status {} (graceful, no 5xx)", r.status_code)
+        s.check("HTTP status (page=0)", "< 500 (graceful)", r.status_code, ok=r.status_code < 500)
 
     assert not gaps, "cert list-by-partner negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: invalid cert-list filter/pagination handled gracefully (never 5xx)")
@@ -315,32 +300,33 @@ async def test_partner_api_certifications_sa_004(sa_partners_client):
         return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
 
     within = 30
-    async with async_step(f"[1/2] GET /sa/certifications?expiringWithinDays={within}"):
+    async with async_step(f"[1/2] GET /sa/certifications?expiringWithinDays={within}") as s:
         resp = await sa_partners_client.list_certifications(limit=50, expiringWithinDays=within)
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert isinstance(resp.data, list), "`data` must be a list"
-        assert resp.message, "`message` should be present"
-        logger.info("CHECK envelope → OK (total={}, returned={})", resp.total, len(resp.data))
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("data", "<list>", type(resp.data).__name__, ok=isinstance(resp.data, list))
+        s.check("message", "<present>", resp.message, ok=bool(resp.message))
         if resp.data:
             cutoff = datetime.now(UTC) + timedelta(days=within)
-            for c in resp.data:
-                exp = c.get("expiresAt")
-                assert exp and _parse(exp) <= cutoff, (
-                    f"a returned cert must expire within {within} days, got expiresAt={exp}"
-                )
-            logger.info(
-                "CHECK filter semantic → OK ({} cert(s), all expire ≤ {}d)", len(resp.data), within
+            late = [
+                c.get("expiresAt")
+                for c in resp.data
+                if not (c.get("expiresAt") and _parse(c.get("expiresAt")) <= cutoff)
+            ]
+            s.check(
+                f"expiresAt of {len(resp.data)} cert(s)",
+                f"<= now + {within}d",
+                late or "<all within window>",
+                ok=not late,
             )
         else:
             logger.warning(
-                "CHECK filter semantic — SKIPPED: SA-wide cert list empty on this env "
+                "filter semantic SKIPPED: SA-wide cert list empty on this env "
                 "(total=0; certs visible via per-partner list — confirm BE scoping)"
             )
 
-    async with async_step("[2/2] expiringWithinDays max boundary (365) is accepted"):
+    async with async_step("[2/2] expiringWithinDays max boundary (365) is accepted") as s:
         r = await sa_partners_client.list_certifications(limit=5, expiringWithinDays=365)
-        assert r.status_code == 200, "expiringWithinDays=365 (max) must be accepted"
-        logger.info("CHECK boundary → OK (expiringWithinDays=365 accepted)")
+        s.check("body statusCode (expiringWithinDays=365)", 200, r.status_code)
 
     logger.info("RESULT: expiring-cert list contract verified (expiringWithinDays bounded 1..365)")
 
@@ -370,14 +356,11 @@ async def test_partner_api_certifications_sa_014(sa_partners_client):
     ]
     gaps: list[str] = []
     for idx, (label, params, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject invalid: {label}", soft=gaps):
+        async with async_step(f"[{idx}/{len(cases)}] Reject invalid: {label}", soft=gaps) as s:
             r = await sa_partners_client.raw_list_certifications(expected_status=None, **params)
             msg = str(r.json().get("message") or "")
-            if 400 <= r.status_code < 500 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "SA cert-list negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all {} invalid SA cert-list attempts rejected (never 5xx)", len(cases))

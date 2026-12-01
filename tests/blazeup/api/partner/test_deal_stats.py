@@ -42,79 +42,73 @@ def _data(resp) -> dict:
     return data
 
 
-def _assert_core_shape(data: dict, where: str) -> None:
-    """The counters both surfaces share, zero-filled and correctly typed."""
-    for key in _SCALARS:
-        assert key in data, f"{where}: missing `{key}`: {sorted(data)}"
-        value = data[key]
-        assert isinstance(value, int) and not isinstance(value, bool), (
-            f"{where}: {key} is {type(value).__name__} ({value!r}), must be an int"
-        )
-        assert value >= 0, f"{where}: {key} is negative ({value})"
+def _is_count(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
+
+def _check_core_shape(s, data: dict, where: str) -> None:
+    """The counters both surfaces share, zero-filled and correctly typed.
+
+    Zero-filled is the contract: an absent bucket key would render a blank instead of 0.
+    """
+    problems = [f"{k}={data.get(k, '<missing>')!r}" for k in _SCALARS if not _is_count(data.get(k))]
     for bucket, members in (("byStatus", _STATUSES), ("byType", _TYPES)):
-        assert bucket in data, f"{where}: missing `{bucket}`: {sorted(data)}"
-        got = data[bucket]
-        assert isinstance(got, dict), f"{where}: `{bucket}` must be an object"
-        missing = [m for m in members if m not in got]
-        assert not missing, (
-            f"{where}: `{bucket}` is missing {missing}. The aggregate is documented as "
-            "zero-filled, so an absent key is a defect — a dashboard reading it would render "
-            "a blank instead of 0"
-        )
-        for member, count in got.items():
-            assert isinstance(count, int) and not isinstance(count, bool), (
-                f"{where}: {bucket}.{member} is {type(count).__name__} ({count!r})"
-            )
-            assert count >= 0, f"{where}: {bucket}.{member} is negative ({count})"
+        got = data.get(bucket)
+        if not isinstance(got, dict):
+            problems.append(f"{bucket} not an object")
+            continue
+        if missing := [m for m in members if m not in got]:
+            problems.append(f"{bucket} missing {missing}")
+        problems += [f"{bucket}.{m}={c!r}" for m, c in got.items() if not _is_count(c)]
+    s.check(
+        f"{where} shape",
+        "<scalars + zero-filled byStatus/byType, ints >= 0>",
+        problems or "<ok>",
+        ok=not problems,
+    )
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_dashboard_data_002(
-    sa_partners_client, sa_deals_client, settings, created_resources
-):
+async def test_partner_api_dashboard_data_002(sa_deals_client, referral_portal):
     """PARTNER_API_DASHBOARD_DATA_002: partner reads own pipeline KPIs - scoped, no SA-only fields.
 
-    GET /v1/partner/portal/deals/stats. A fresh partner starts at zero across the board, then
-    registers one deal and the counters must move by exactly one — that is what proves the
-    aggregate is computed rather than stubbed, and it is reachable here because the partner
-    owns the data it is counting.
+    GET /v1/partner/portal/deals/stats. The partner reads its aggregate, registers one deal,
+    and the counters must move by exactly one — that is what proves the aggregate is computed
+    rather than stubbed, and it is reachable here because the partner owns the data it is
+    counting.
 
     The other half is a leak check: `byProvisioningState` is SA-only (§2.1) and must not be on
     this surface, no matter what the shared Swagger example shows.
 
-    Precondition: an ACTIVE partner with a portal session and no deals.
+    Precondition: the fixed Referral partner's portal session (its deals accumulate — the
+    counts are compared before / after, never against a constant).
     """
-    async with async_step("[1/5] Setup: mint an active partner + portal session"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/5] Setup: the fixed Referral partner's portal session"):
+        portal, partner_id, _uid = referral_portal
         logger.info("SETUP: partner={}", partner_id)
 
-    async with async_step("[2/5] A partner with no deals reads a fully zero-filled aggregate"):
+    async with async_step("[2/5] The partner reads a zero-filled aggregate that adds up") as s:
         before = _data(await portal.get_deal_stats())
-        _assert_core_shape(before, "portal stats (empty partner)")
-        assert before["total"] == 0, (
-            f"a partner that has registered nothing reports total={before['total']} — the "
-            "aggregate is not scoped to the caller"
+        _check_core_shape(s, before, "portal stats")
+        before_status = before.get("byStatus") or {}
+        s.check(
+            "sum(byStatus)",
+            f"== total ({before.get('total')})",
+            sum(before_status.values()),
+            ok=sum(before_status.values()) == before.get("total"),
         )
-        assert all(v == 0 for v in before["byStatus"].values()), (
-            f"byStatus is non-zero for a partner with no deals: {before['byStatus']}"
-        )
-        logger.info("CHECK empty partner → every counter 0, all buckets present → OK")
 
-    async with async_step("[3/5] `byProvisioningState` must NOT be on the partner surface"):
-        assert "byProvisioningState" not in before, (
-            "the partner-portal stats surface returned `byProvisioningState` "
-            f"({before.get('byProvisioningState')}). It is SA-only (AC-19/AC-20, §2.1): it "
-            "exposes the internal provisioning watchdog — including how many tenants are "
-            "OVERDUE — to the partner. The published Swagger example does show this field "
-            "because both routes share one DTO, so the spec is not the authority here"
+    async with async_step("[3/5] `byProvisioningState` must NOT be on the partner surface") as s:
+        # SA-only (AC-19/AC-20, §2.1) — the shared Swagger example shows it on both routes.
+        s.check(
+            "byProvisioningState",
+            "<absent>",
+            before.get("byProvisioningState", "<absent>"),
+            ok="byProvisioningState" not in before,
         )
-        logger.info("CHECK byProvisioningState absent from the portal surface → OK")
 
-    async with async_step("[4/5] Registering one deal moves the counters by exactly one"):
+    async with async_step("[4/5] Registering one deal moves the counters by exactly one") as s:
         plan_id = await sa_deals_client.pick_billing_plan_id()
         created = (await portal.register_deal(make_deal(None, plan_id, **make_prospect()))).json()
         deal = created.get("data") or {}
@@ -122,39 +116,36 @@ async def test_partner_api_dashboard_data_002(
         assert deal.get("_id"), "precondition: the partner must be able to register a deal"
 
         after = _data(await portal.get_deal_stats())
-        _assert_core_shape(after, "portal stats (one deal)")
-        assert after["total"] == 1, f"after one registration total={after['total']}, expected 1"
-        assert after["byStatus"][status] == 1, (
-            f"the deal is {status!r} but byStatus[{status!r}]={after['byStatus'][status]} — the "
-            "aggregate is not counting it"
+        by_status = after.get("byStatus") or {}
+        _check_core_shape(s, after, "portal stats")
+        s.check("total", before["total"] + 1, after.get("total"))
+        s.check(f"byStatus[{status}]", before_status.get(status, 0) + 1, by_status.get(status))
+        s.check(
+            f"byType[{deal_type}]",
+            (before.get("byType") or {}).get(deal_type, 0) + 1,
+            (after.get("byType") or {}).get(deal_type),
         )
-        assert after["byType"][deal_type] == 1, (
-            f"byType[{deal_type!r}]={after['byType'][deal_type]}, expected 1"
+        s.check(
+            "sum(byStatus)",
+            f"== total ({after.get('total')})",
+            sum(by_status.values()),
+            ok=sum(by_status.values()) == after.get("total"),
         )
-        assert sum(after["byStatus"].values()) == after["total"], (
-            f"byStatus sums to {sum(after['byStatus'].values())} but total is {after['total']} "
-            "— every deal must fall in exactly one status bucket"
-        )
-        logger.info("CHECK one deal → total 1, {} bucket 1, sums agree → OK", status)
 
-    async with async_step("[5/5] The `status` filter narrows the aggregate"):
+    async with async_step("[5/5] The `status` filter narrows the aggregate") as s:
         matching = _data(await portal.get_deal_stats(params={"status": status}))
-        assert matching["total"] == 1, f"status={status!r} reports total={matching['total']}"
+        s.check(f"total (status={status})", by_status.get(status), matching.get("total"))
 
-        other = next(s for s in _STATUSES if s != status)
-        empty = _data(await portal.get_deal_stats(params={"status": other}))
-        assert empty["total"] == 0, (
-            f"status={other!r} reports total={empty['total']} although the only deal is "
-            f"{status!r} — the filter was accepted and ignored"
-        )
-        logger.info("CHECK status filter narrows → OK ({} → 1, {} → 0)", status, other)
+        other = next(x for x in _STATUSES if x != status)
+        narrowed = _data(await portal.get_deal_stats(params={"status": other}))
+        s.check(f"total (status={other})", by_status.get(other, 0), narrowed.get("total"))
 
     logger.info("RESULT: portal pipeline KPIs verified — scoped, counted, no SA-only field")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_dashboard_data_003(sa_partners_client, settings, created_resources):
+async def test_partner_api_dashboard_data_003(referral_portal):
     """PARTNER_API_DASHBOARD_DATA_003: partner pipeline KPIs invalid filter - correct rejection.
 
     Negative counterpart of _002. A status outside the enum must be refused with a 400 naming
@@ -163,44 +154,37 @@ async def test_partner_api_dashboard_data_003(sa_partners_client, settings, crea
 
     All cases run and failures are collected.
     """
-    async with async_step("[1/3] Setup: mint an active partner + portal session"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/3] Setup: the fixed Referral partner's portal session"):
+        portal, partner_id, _uid = referral_portal
         logger.info("SETUP: partner={}", partner_id)
 
     gaps: list[str] = []
 
     async with async_step(
         "[2/3] A status outside the enum → 400 listing the allowed values", soft=gaps
-    ):
+    ) as s:
         resp = await portal.get_deal_stats(params={"status": "bogus"}, expected_status=None)
-        if resp.status_code != 400:
-            gaps.append(f"status='bogus' answered {resp.status_code}, expected 400")
-        elif missing := [s for s in _STATUSES if s not in resp.text]:
-            gaps.append(f"the 400 for a bad status does not list {missing}")
-        else:
-            logger.info("CHECK status='bogus' → 400 listing every status → OK")
+        s.check("HTTP status (status=bogus)", 400, resp.status_code)
+        if resp.status_code == 400:
+            missing = [x for x in _STATUSES if x not in resp.text]
+            s.check("allowed statuses listed", "<all>", missing or "<all>", ok=not missing)
 
     async with async_step(
         "[3/3] A search matching nothing → 200 zeroed, never an error", soft=gaps
-    ):
+    ) as s:
         resp = await portal.get_deal_stats(
             params={"search": "QA-AUTO no such prospect"}, expected_status=None
         )
-        if resp.status_code != 200:
-            gaps.append(
-                f"an unmatched search answered {resp.status_code}; no match is a zeroed "
-                "aggregate, not an error"
-            )
-        else:
+        s.check("HTTP status (unmatched search)", 200, resp.status_code)
+        if resp.status_code == 200:
             data = _data(resp)
-            if data["total"] != 0:
-                gaps.append(f"an unmatched search reports total={data['total']} — search ignored")
-            elif "byStatus" not in data:
-                gaps.append("a zeroed aggregate dropped `byStatus` — it must stay zero-filled")
-            else:
-                logger.info("CHECK unmatched search → 200, zeroed, still filled → OK")
+            s.check("total", 0, data.get("total"))
+            s.check(
+                "byStatus",
+                "<present (zero-filled)>",
+                "byStatus" in data or "<missing>",
+                ok="byStatus" in data,
+            )
 
     assert not gaps, "Gaps on the portal deal stats:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: invalid filters refused, empty result distinguished from an error")
@@ -208,9 +192,7 @@ async def test_partner_api_dashboard_data_003(sa_partners_client, settings, crea
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_pipeline_management_012(
-    sa_partners_client, sa_deals_client, settings, created_resources
-):
+async def test_partner_api_pipeline_management_012(sa_deals_client, referral_portal):
     """PARTNER_API_PIPELINE_MANAGEMENT_012: SA reads pipeline KPIs across all partners.
 
     GET /v1/sa/deals/stats. The SA-wide twin of DASHBOARD_DATA_002: same counters plus
@@ -223,65 +205,71 @@ async def test_partner_api_pipeline_management_012(
 
     Read-only apart from one deal registered to give the filter something to find.
     """
-    async with async_step("[1/5] GET the SA aggregate → correctly shaped, SA-wide"):
+    async with async_step("[1/5] GET the SA aggregate → correctly shaped, SA-wide") as s:
         overall = _data(await sa_deals_client.get_deal_stats())
-        _assert_core_shape(overall, "SA stats")
-        assert overall["total"] > 0, (
-            "the SA-wide aggregate reports 0 deals, but staging holds well over a thousand — "
-            "the aggregate is not reading the collection"
-        )
-        logger.info("CHECK SA aggregate → OK (total={})", overall["total"])
+        _check_core_shape(s, overall, "SA stats")
+        total = overall.get("total")
+        s.check("total (SA-wide)", "> 0", total, ok=isinstance(total, int) and total > 0)
 
-    async with async_step("[2/5] `byProvisioningState` is present and zero-filled HERE"):
-        assert "byProvisioningState" in overall, (
-            "the SA aggregate is missing `byProvisioningState`. It is the only surface allowed "
-            "to carry it (AC-19/AC-20), and it is how the provisioning watchdog backlog is read"
+    async with async_step("[2/5] `byProvisioningState` is present and zero-filled HERE") as s:
+        bucket = overall.get("byProvisioningState")
+        s.check(
+            "byProvisioningState",
+            "<present>",
+            "<present>" if bucket is not None else "<absent>",
+            ok=bucket is not None,
         )
-        bucket = overall["byProvisioningState"]
-        missing = [s for s in _PROVISIONING if s not in bucket]
-        assert not missing, f"`byProvisioningState` is missing {missing}: {sorted(bucket)}"
-        for state, count in bucket.items():
-            assert isinstance(count, int) and count >= 0, (
-                f"byProvisioningState.{state} is {count!r}"
-            )
-        logger.info("CHECK byProvisioningState present, zero-filled → OK ({})", bucket)
+        assert isinstance(bucket, dict), "byProvisioningState must be an object"  # read below
+        missing = [x for x in _PROVISIONING if x not in bucket]
+        s.check(
+            "byProvisioningState keys", "<all states>", missing or "<all states>", ok=not missing
+        )
+        bad = {k: v for k, v in bucket.items() if not (isinstance(v, int) and v >= 0)}
+        s.check("byProvisioningState counts", "<ints >= 0>", bad or bucket, ok=not bad)
 
-    async with async_step("[3/5] The aggregate agrees with the list it summarises"):
+    async with async_step("[3/5] The aggregate agrees with the list it summarises") as s:
         listed = (await sa_deals_client.list_deals(params={"limit": 1})).json()
-        assert listed.get("total") == overall["total"], (
-            f"GET /v1/sa/deals reports total={listed.get('total')} but /deals/stats reports "
-            f"{overall['total']}. Two views of one collection disagreeing means the stats match "
-            "stage has drifted from the list query"
+        s.check(
+            "GET /sa/deals total",
+            f"== stats total ({overall.get('total')})",
+            listed.get("total"),
+            ok=listed.get("total") == overall.get("total"),
         )
-        assert sum(overall["byStatus"].values()) == overall["total"], (
-            f"byStatus sums to {sum(overall['byStatus'].values())}, total is {overall['total']}"
+        by_status_sum = sum((overall.get("byStatus") or {}).values())
+        s.check(
+            "sum(byStatus)",
+            f"== stats total ({overall.get('total')})",
+            by_status_sum,
+            ok=by_status_sum == overall.get("total"),
         )
-        logger.info("CHECK stats total == list total == byStatus sum → OK")
 
-    async with async_step("[4/5] Setup: a partner with exactly one known deal"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[4/5] Setup: the Referral partner registers one more deal"):
+        portal, partner_id, _uid = referral_portal
         plan_id = await sa_deals_client.pick_billing_plan_id()
         created = (await portal.register_deal(make_deal(None, plan_id, **make_prospect()))).json()
         deal = created.get("data") or {}
         assert deal.get("_id"), "precondition: the partner must be able to register a deal"
-        logger.info("SETUP: partner={} one deal, status={}", partner_id, deal.get("status"))
+        own = _data(await portal.get_deal_stats())  # the partner's own view of its deals
+        logger.info("SETUP: partner={} deal status={}", partner_id, deal.get("status"))
 
-    async with async_step("[5/5] `partnerId` narrows the aggregate to that partner alone"):
+    async with async_step("[5/5] `partnerId` narrows the aggregate to that partner alone") as s:
         scoped = _data(await sa_deals_client.get_deal_stats(params={"partnerId": partner_id}))
-        _assert_core_shape(scoped, "SA stats (scoped)")
-        assert scoped["total"] == 1, (
-            f"partnerId={partner_id} reports total={scoped['total']} for a partner with exactly "
-            f"one deal. If it equals the platform total ({overall['total']}) the filter is "
-            "accepted and ignored, and every per-partner figure SA sees is wrong"
+        _check_core_shape(s, scoped, "SA stats (scoped)")
+        # total == platform total would mean the filter is accepted and ignored; the SA view of
+        # one partner must equal that partner's own view.
+        s.check(
+            f"total (partnerId, platform={overall.get('total')})",
+            f"== the partner's own total ({own.get('total')})",
+            scoped.get("total"),
+            ok=scoped.get("total") == own.get("total") and scoped.get("total") < overall["total"],
         )
-        assert scoped["byStatus"][deal["status"]] == 1, (
-            f"scoped byStatus[{deal['status']!r}]={scoped['byStatus'][deal['status']]}"
+        s.check(
+            f"byStatus[{deal['status']}] (scoped)",
+            (own.get("byStatus") or {}).get(deal["status"]),
+            (scoped.get("byStatus") or {}).get(deal["status"]),
         )
         empty = _data(await sa_deals_client.get_deal_stats(params={"partnerId": _GHOST}))
-        assert empty["total"] == 0, f"a ghost partnerId reports total={empty['total']}"
-        logger.info("CHECK partnerId narrows → OK (1 of {}), ghost → 0", overall["total"])
+        s.check("total (ghost partnerId)", 0, empty.get("total"))
 
     logger.info(
         "RESULT: SA pipeline KPIs verified — SA-wide, watchdog block present, filters narrow"
@@ -301,7 +289,9 @@ async def test_partner_api_pipeline_management_013(sa_deals_client):
     """
     gaps: list[str] = []
 
-    async with async_step("[1/3] Every enum filter refuses a value outside the spec", soft=gaps):
+    async with async_step(
+        "[1/3] Every enum filter refuses a value outside the spec", soft=gaps
+    ) as s:
         for param, allowed in (
             ("status", _STATUSES),
             ("dealType", _TYPES),
@@ -311,42 +301,32 @@ async def test_partner_api_pipeline_management_013(sa_deals_client):
             resp = await sa_deals_client.get_deal_stats(
                 params={param: "bogus"}, expected_status=None
             )
-            if resp.status_code != 400:
-                gaps.append(f"{param}='bogus' answered {resp.status_code}, expected 400")
-            elif missing := [v for v in allowed if v not in resp.text]:
-                gaps.append(f"the 400 for a bad {param} does not list {missing}")
-            else:
-                logger.info("CHECK {}='bogus' → 400 listing every value → OK", param)
+            missing = [v for v in allowed if v not in resp.text]
+            s.check(
+                f"{param}=bogus",
+                "400 listing every allowed value",
+                resp.status_code if not missing else f"{resp.status_code}, not listing {missing}",
+                ok=resp.status_code == 400 and not missing,
+            )
 
-    async with async_step("[2/3] A malformed partnerId → 400", soft=gaps):
+    async with async_step("[2/3] A malformed partnerId → 400", soft=gaps) as s:
         resp = await sa_deals_client.get_deal_stats(
             params={"partnerId": "not-an-id"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(f"partnerId='not-an-id' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed partnerId → 400 → OK")
+        s.check("HTTP status (partnerId=not-an-id)", 400, resp.status_code)
 
-    async with async_step("[3/3] A ghost partnerId → 200 zeroed, still fully filled", soft=gaps):
+    async with async_step(
+        "[3/3] A ghost partnerId → 200 zeroed, still fully filled", soft=gaps
+    ) as s:
         resp = await sa_deals_client.get_deal_stats(
             params={"partnerId": _GHOST}, expected_status=None
         )
-        if resp.status_code != 200:
-            gaps.append(
-                f"a ghost partnerId answered {resp.status_code}; a valid-format id with no "
-                "matches is a zeroed aggregate, not an error"
-            )
-        else:
+        s.check("HTTP status (ghost partnerId)", 200, resp.status_code)
+        if resp.status_code == 200:
             data = _data(resp)
-            if data["total"] != 0:
-                gaps.append(f"a ghost partnerId reports total={data['total']} — filter ignored")
-            elif any(b not in data for b in ("byStatus", "byType", "byProvisioningState")):
-                gaps.append(
-                    f"a zeroed SA aggregate dropped buckets: {sorted(data)}. Zero-filling must "
-                    "survive an empty match, or a dashboard renders blanks instead of zeros"
-                )
-            else:
-                logger.info("CHECK ghost partnerId → 200, zeroed, all buckets present → OK")
+            s.check("total", 0, data.get("total"))
+            dropped = [b for b in ("byStatus", "byType", "byProvisioningState") if b not in data]
+            s.check("buckets", "<all present>", dropped or "<all present>", ok=not dropped)
 
     assert not gaps, "Gaps on GET /v1/sa/deals/stats:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every invalid filter refused, empty result distinguished from an error")

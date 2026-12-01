@@ -39,7 +39,7 @@ These complement loguru built-ins (INFO=20, SUCCESS=25, WARNING=30, ERROR=40).
 
 import re
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import Any
 
@@ -115,6 +115,117 @@ class SoftStepFailure(AssertionError):
     """Raised INSIDE the Allure step only, so Allure paints that step red; never escapes."""
 
 
+_VALUE_PREVIEW_LIMIT = 60
+
+
+def _fmt_val(value: Any) -> str:
+    """Short, readable rendering of an expected/actual value for the log lines."""
+    text = value if isinstance(value, str) else repr(value)
+    text = " ".join(str(text).split())
+    if len(text) > _VALUE_PREVIEW_LIMIT:
+        text = text[: _VALUE_PREVIEW_LIMIT - 1] + "…"
+    return text
+
+
+class StepChecks:
+    """Collects a step's pass criteria and prints them as ``expect:`` / ``actual:``.
+
+    Yielded by :func:`step` / :func:`async_step`. Each :meth:`check` records ONE
+    criterion, so the criteria and the evidence come from the same place — a hand-written
+    "expect" string drifts from the asserts it describes, this cannot. Both lines are
+    printed even when the step fails (an ``assert`` would stop before logging the actual
+    values, which is exactly when they are wanted).
+
+    Example::
+
+        async with async_step("[2/5] Deal is accepted + persisted") as s:
+            s.check("statusCode", 200, resp.status_code)
+            s.check("_id", "<assigned>", deal_id, ok=bool(deal_id))
+
+    Verdict: with no ``soft`` list the step raises ``AssertionError`` naming each failed
+    criterion; with one, the failures are appended to it and the run continues.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[tuple[str, Any, Any, bool]] = []
+        self._emitted = False
+
+    def check(self, label: str, expected: Any, actual: Any, *, ok: bool | None = None) -> bool:
+        """Record one criterion. ``ok`` overrides the default ``expected == actual``."""
+        passed = (expected == actual) if ok is None else bool(ok)
+        self._items.append((label, expected, actual, passed))
+        return passed
+
+    def check_echo(
+        self,
+        sent: dict[str, Any],
+        stored: Any,
+        fields: tuple[str, ...],
+        *,
+        label: str | None = None,
+    ) -> bool:
+        """ONE criterion: every field in *fields* came back exactly as sent.
+
+        The register/update tests echo-check 8-10 fields each; recording them
+        individually would push the expect/actual lines past readability, so they
+        collapse into a single criterion whose ``actual`` names only what diverged.
+        """
+        diverged = [
+            f"{f}: sent {sent[f]!r}, stored {stored.get(f)!r}"
+            for f in fields
+            if stored.get(f) != sent[f]
+        ]
+        return self.check(
+            label or f"{len(fields)} submitted fields",
+            "<all stored as sent>",
+            "; ".join(diverged) or "<all stored as sent>",
+            ok=not diverged,
+        )
+
+    async def check_visible(self, label: str, locator: Any, *, visible: bool = True) -> bool:
+        """ONE criterion: a UI element is visible (or, with ``visible=False``, hidden)."""
+        shown = await locator.is_visible()
+        return self.check(
+            label,
+            "<visible>" if visible else "<hidden>",
+            "<visible>" if shown else "<hidden>",
+            ok=shown == visible,
+        )
+
+    async def check_all_visible(
+        self, label: str, names: Iterable[str], locator_for: Callable[[str], Any]
+    ) -> bool:
+        """ONE criterion: every named element renders; ``actual`` lists only the hidden ones."""
+        names = list(names)
+        hidden = [n for n in names if not await locator_for(n).is_visible()]
+        return self.check(
+            label, names, f"hidden: {hidden}" if hidden else "<all visible>", ok=not hidden
+        )
+
+    @property
+    def failures(self) -> list[str]:
+        return [
+            f"{label}: expected {_fmt_val(exp)}, got {_fmt_val(act)}"
+            for label, exp, act, ok in self._items
+            if not ok
+        ]
+
+    def failure_message(self) -> str:
+        return " | ".join(self.failures)
+
+    def emit(self) -> None:
+        """Log the ``expect:`` / ``actual:`` pair once (no-op when nothing was checked)."""
+        if self._emitted or not self._items:
+            return
+        self._emitted = True
+        expect = " · ".join(f"{label}={_fmt_val(exp)}" for label, exp, _, _ in self._items)
+        actual = " · ".join(f"{label}={_fmt_val(act)}" for label, _, act, _ in self._items)
+        bad = [label for label, _, _, ok in self._items if not ok]
+        verdict = "✔" if not bad else f"✘ {', '.join(bad)}"
+        logger.info("  expect: {}", expect)
+        logger.info("  actual: {}  {}", actual, verdict)
+
+
 def _step_label(name: str) -> str:
     """'[2/5] Do X' -> '[2/5]'; a step without a number keeps its whole name."""
     m = _STEP_NO_RE.match(name)
@@ -171,10 +282,14 @@ def step(name: str, *, soft: list[str] | None = None, **params: Any) -> Generato
     start = time.perf_counter()
     before = len(soft) if soft is not None else 0
     logger.log("STEP", "{}{}", name, param_str)
+    checks = StepChecks()
     with suppress(SoftStepFailure), _allure_step(name):
         try:
-            yield
+            yield checks
+            if checks.failures and soft is None:
+                raise AssertionError(checks.failure_message())
         except Exception as exc:
+            checks.emit()
             elapsed_ms = int((time.perf_counter() - start) * 1000)
             logger.error(
                 "  FAIL | {} ({}ms) -- {}: {}",
@@ -184,6 +299,9 @@ def step(name: str, *, soft: list[str] | None = None, **params: Any) -> Generato
                 exc,
             )
             raise
+        checks.emit()
+        if soft is not None:
+            soft.extend(checks.failures)
         if added := _new_soft_failures(name, soft, before, start):
             raise SoftStepFailure(added)
 
@@ -191,7 +309,7 @@ def step(name: str, *, soft: list[str] | None = None, **params: Any) -> Generato
 @asynccontextmanager
 async def async_step(
     name: str, *, soft: list[str] | None = None, **params: Any
-) -> AsyncGenerator[None]:
+) -> AsyncGenerator[StepChecks]:
     """Async context manager that logs a named test step.
 
     Emits a STEP-level entry on start.  On failure, emits an ERROR with the
@@ -217,10 +335,14 @@ async def async_step(
     start = time.perf_counter()
     before = len(soft) if soft is not None else 0
     logger.log("STEP", "{}{}", name, param_str)
+    checks = StepChecks()
     with suppress(SoftStepFailure), _allure_step(name):
         try:
-            yield
+            yield checks
+            if checks.failures and soft is None:
+                raise AssertionError(checks.failure_message())
         except Exception as exc:
+            checks.emit()
             elapsed_ms = int((time.perf_counter() - start) * 1000)
             logger.error(
                 "  FAIL | {} ({}ms) -- {}: {}",
@@ -230,6 +352,9 @@ async def async_step(
                 exc,
             )
             raise
+        checks.emit()
+        if soft is not None:
+            soft.extend(checks.failures)
         if added := _new_soft_failures(name, soft, before, start):
             raise SoftStepFailure(added)
 

@@ -17,9 +17,11 @@ Usage::
 """
 
 import contextlib
+import re
 import time
 
 from loguru import logger
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import expect
 
@@ -72,13 +74,22 @@ class PartnerShellPage(BasePage):
         route = self._meta(section)["route"]
         return self.page.locator(f"{PartnerShellLocators.SIDEBAR} a[href='{route}']").first
 
+    async def open_mobile_menu(self) -> None:
+        """Mobile width: slide the off-canvas sidebar in via the top bar's 'Open menu'."""
+        await self.click_on(
+            self.page.get_by_role("button", name=PartnerShellLocators.MOBILE_MENU_NAME).first,
+            PartnerShellLocators.MOBILE_MENU_NAME,
+        )
+
     # -- shell chrome ---------------------------------------------------------
     # Present on every section, including a broken one. Proving the chrome rendered
     # is a different claim from proving a section rendered (marker_locator).
 
     def brand(self):
-        """Locator for the portal brand text in the shell chrome."""
-        return self.page.get_by_text(PartnerShellLocators.BRAND_TEXT, exact=False).first
+        """Locator for the portal brand (the BlazeUp logo) in the shell header."""
+        name = PartnerShellLocators.BRAND_LOGO_NAME
+        header = self.page.locator("header")
+        return header.get_by_role("img", name=name).or_(header.get_by_label(name)).first
 
     def profile_button(self):
         """Locator for the profile-menu control in the shell chrome."""
@@ -119,6 +130,227 @@ class PartnerShellPage(BasePage):
         each test logs in afresh, see ``partner_authenticated_page``) is what expires.
         """
         return PartnerShellLocators.is_login_url(self.page.url)
+
+    async def wait_signed_out(self, timeout: int = 20_000, poll_ms: int = 300) -> bool:
+        """Poll until the portal bounces to the login screen; False if it never does."""
+        deadline = time.perf_counter() + timeout / 1000
+        while not self.signed_out():
+            if time.perf_counter() >= deadline:
+                return False
+            await self.page.wait_for_timeout(poll_ms)
+        return True
+
+    # -- header: language + profile menu -------------------------------------
+
+    def _header(self):
+        return self.page.locator("header").first
+
+    async def choose_language(self, name: str) -> None:
+        """Pick *name* ('English' / 'Tiếng Việt') in the header language menu."""
+        button = self._header().get_by_role(
+            "button", name=re.compile(PartnerShellLocators.LANGUAGE_BUTTON_RE)
+        )
+        await self.click_on(button.first, "Language")
+        await self.click_on(
+            self.page.get_by_role("option", name=name, exact=True).first, f"Language · {name}"
+        )
+        code = PartnerShellLocators.LANGUAGES[name]
+        await self.page.wait_for_function(f"() => document.documentElement.lang === '{code}'")
+        await self._quiet()
+
+    async def _quiet(self, timeout: int = 10_000) -> None:
+        """Let in-flight requests finish before a full navigation.
+
+        The portal rotates its single-use refresh token on reload; reloading while a
+        refresh is still in flight dropped the session (SHELL_004, 2026-10-30) — a user
+        does not navigate within milliseconds of a click, so the test does not either.
+        """
+        with contextlib.suppress(PlaywrightTimeoutError):
+            await self.page.wait_for_load_state("networkidle", timeout=timeout)
+
+    async def html_lang(self) -> str:
+        return await self.page.evaluate("() => document.documentElement.lang")
+
+    async def store_language(self, code: str) -> None:
+        """Set the stored language directly (cleanup — the UI way is ``choose_language``)."""
+        key = PartnerShellLocators.LANGUAGE_STORAGE_KEY
+        await self.page.evaluate(f"() => localStorage.setItem('{key}', '{code}')")
+
+    async def stored_language(self) -> str | None:
+        key = PartnerShellLocators.LANGUAGE_STORAGE_KEY
+        return await self.page.evaluate(f"() => localStorage.getItem('{key}')")
+
+    async def page_title(self, route: str, expected: str, timeout: int = 45_000) -> str:
+        """Open *route*; return *expected* once <main> shows it, else what the page shows.
+
+        Pages do not share a heading tag (the title sits in a breadcrumb + h1/h3), so the
+        title is matched as the opening text of <main>. A bounce to /login returns
+        '<signed out>' at once instead of waiting out *timeout*.
+        """
+        await self._quiet()
+        await self.goto(route)
+        main = self.page.locator(PartnerShellLocators.MAIN).first
+        head = ""
+        deadline = time.perf_counter() + timeout / 1000
+        while time.perf_counter() < deadline:
+            if self.signed_out():
+                return "<signed out>"
+            if await main.count():
+                head = " ".join((await main.inner_text()).split())[:80]
+                if head.startswith(expected) or f" {expected} " in f" {head} ":
+                    return expected
+            await self.page.wait_for_timeout(300)
+        return head or "<nothing rendered>"
+
+    async def profile_menu_items(self) -> list[str]:
+        """Open the avatar menu and return its item labels (menu left open)."""
+        await self.click_on(
+            self._header().get_by_role("button", name=PartnerShellLocators.PROFILE_BUTTON_NAME),
+            "Open profile menu",
+        )
+        items = self.page.get_by_role("option").or_(self.page.get_by_role("menuitem"))
+        await items.first.wait_for(state="visible", timeout=10_000)
+        return [" ".join(t.split()) for t in await items.all_inner_texts()]
+
+    async def choose_profile_menu(self, item: str) -> None:
+        """Click *item* in the (open) avatar menu."""
+        option = self.page.get_by_role("option", name=item, exact=True).or_(
+            self.page.get_by_role("menuitem", name=item, exact=True)
+        )
+        await self.click_on(option.first, f"Profile menu · {item}")
+
+    def watch_data_api(self) -> list[str]:
+        """Start recording portal DATA responses that succeeded; returns the live list.
+
+        Each entry is ``"<status> <path>"`` for a 2xx from …/partner/portal|directory/… —
+        while signed out, any entry is data served to a visitor without a session.
+        """
+        served: list[str] = []
+        data_re = re.compile(PartnerShellLocators.DATA_API_RE)
+
+        def on_response(resp) -> None:
+            if data_re.search(resp.url) and 200 <= resp.status < 300:
+                served.append(f"{resp.status} {resp.url.split('?')[0].split('.ai', 1)[-1]}")
+
+        self.page.on("response", on_response)
+        return served
+
+    async def not_found_shown(self, timeout: int = 15_000) -> bool:
+        """True once the 404 page ('The page you are looking for does not exist.') shows."""
+        text = self.page.get_by_text(PartnerShellLocators.NOT_FOUND_TEXT, exact=True).first
+        with contextlib.suppress(PlaywrightTimeoutError):
+            await text.wait_for(state="visible", timeout=timeout)
+        return await text.is_visible()
+
+    async def sidebar_shown(self) -> bool:
+        return await self.page.locator(PartnerShellLocators.SIDEBAR).first.is_visible()
+
+    async def sidebar_state(self) -> dict:
+        """The sidebar as the user sees it.
+
+        ``state`` (data-state collapsed/expanded), ``width`` (px), ``labels`` (nav text
+        shown), ``names`` (each link's accessible name — what a screen reader announces,
+        icons included) and ``current`` (the href marked aria-current=page).
+        """
+        return await self.page.locator(PartnerShellLocators.SIDEBAR).first.evaluate(
+            """a => {
+                const links = [...a.querySelectorAll('a[href]')];
+                return {
+                    state: a.getAttribute('data-state'),
+                    width: Math.round(a.getBoundingClientRect().width),
+                    labels: links.map(x => (x.innerText || '').trim()).filter(Boolean),
+                    names: links.map(x => (x.getAttribute('aria-label') || x.innerText || '').trim()),
+                    current: (links.find(x => x.getAttribute('aria-current') === 'page') || {})
+                        .getAttribute?.('href') || null,
+                };
+            }"""
+        )
+
+    def sidebar_toggle(self, name: str):
+        """The sidebar button by its current name ('Expand sidebar' / 'Collapse sidebar')."""
+        return self.page.get_by_role("button", name=name, exact=True).first
+
+    async def toggle_sidebar(self, name: str) -> None:
+        """Click the sidebar button named *name* and wait for the width to settle."""
+        want = "expanded" if name == PartnerShellLocators.SIDEBAR_EXPAND_NAME else "collapsed"
+        await self.click_on(self.sidebar_toggle(name), name)
+        aside = self.page.locator(f"{PartnerShellLocators.SIDEBAR}[data-state='{want}']").first
+        await aside.wait_for(state="attached", timeout=10_000)
+        await self.page.wait_for_timeout(300)  # 150 ms width transition
+
+    async def click_sidebar_link(self, name: str) -> None:
+        """Click a nav link by its accessible name (label or icon), then wait for the page."""
+        link = self.page.locator(PartnerShellLocators.SIDEBAR).get_by_role("link", name=name)
+        before = self.page.url
+        await self.click_on(link.first, f"Sidebar · {name}")
+        with contextlib.suppress(PlaywrightTimeoutError):
+            await self.page.wait_for_url(lambda url: url != before, timeout=15_000)
+
+    async def main_left(self) -> int:
+        """Left edge of <main> in px — below the sidebar width means the sidebar covers it."""
+        return await self.page.locator(PartnerShellLocators.MAIN).first.evaluate(
+            "m => Math.round(m.getBoundingClientRect().left)"
+        )
+
+    # -- colour theme ---------------------------------------------------------
+
+    async def theme(self) -> dict:
+        """``mode`` (light/dark class on <html>), ``stored`` (localStorage) and ``background``."""
+        key = PartnerShellLocators.THEME_STORAGE_KEY
+        return await self.page.evaluate(
+            f"""() => ({{
+                mode: ['dark', 'light'].find(c => document.documentElement.classList.contains(c))
+                    || null,
+                stored: localStorage.getItem('{key}'),
+                background: getComputedStyle(document.body).backgroundColor,
+            }})"""
+        )
+
+    async def store_theme(self, mode: str) -> None:
+        """Set the stored theme directly (cleanup — the UI way is the sign-in page switch)."""
+        key = PartnerShellLocators.THEME_STORAGE_KEY
+        await self.page.evaluate(f"() => localStorage.setItem('{key}', '{mode}')")
+
+    async def click_not_found_back(self) -> None:
+        # The 404 page still refreshes the session after its text shows; leaving it while
+        # that single-use token refresh is in flight dropped the session (SHELL_007,
+        # 2026-11-01) — the same race as SHELL_004. Let the page go quiet first.
+        await self._quiet()
+        before = self.page.url
+        await self.click_on(
+            self.page.get_by_role("button", name=PartnerShellLocators.NOT_FOUND_BACK, exact=True),
+            "404 · Back",
+        )
+        with contextlib.suppress(PlaywrightTimeoutError):
+            await self.page.wait_for_url(lambda url: url != before, timeout=10_000)
+
+    async def go_back(self) -> None:
+        """Browser Back. A page that redirects while Back is committing aborts that
+        navigation (net::ERR_ABORTED) — the redirect is what the caller checks next."""
+        logger.log("STEP", "Browser Back")
+        with contextlib.suppress(PlaywrightTimeoutError, PlaywrightError):
+            await self.page.go_back(wait_until="commit", timeout=15_000)
+
+    def current_path(self) -> str:
+        return "/" + self.page.url.split("://", 1)[-1].split("/", 1)[-1].split("?")[0]
+
+    async def visible_text(self, limit: int = 120) -> str:
+        """The page's visible text, whitespace-collapsed and cut to *limit* ('' if blank)."""
+        text = await self.page.locator(PartnerShellLocators.BODY).inner_text()
+        return " ".join(text.split())[:limit]
+
+    async def session_token_present(self) -> bool:
+        key = PartnerShellLocators.SESSION_TOKEN_KEY
+        return bool(await self.page.evaluate(f"() => sessionStorage.getItem('{key}')"))
+
+    async def wait_signed_in(self, timeout: int = 30_000, poll_ms: int = 300) -> bool:
+        """Poll until the portal leaves the login screen; False if it never does."""
+        deadline = time.perf_counter() + timeout / 1000
+        while self.signed_out():
+            if time.perf_counter() >= deadline:
+                return False
+            await self.page.wait_for_timeout(poll_ms)
+        return True
 
     async def wait_ready(self, section: str, timeout: int = 90_000, poll_ms: int = 500) -> None:
         """Wait until a section is READY, distinguishing 'broken' from 'slow'.

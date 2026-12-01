@@ -15,6 +15,7 @@ from loguru import logger
 
 from utils.data_factory import make_deal, make_partner, make_partner_user, unique_email
 from utils.log_helper import async_step
+from utils.partner_portal import member_without_cert
 
 # A syntactically valid Mongo ObjectId that does not exist — for "not found" tests.
 _GHOST_ID = "000000000000000000000000"
@@ -47,49 +48,47 @@ async def test_partner_api_partner_account_management_001(sa_partners_client):
     async with async_step(f"[1/4] Call API: GET /v1/sa/partners (page=1, limit={limit})"):
         resp = await sa_partners_client.list_partners(page=1, limit=limit)
 
-    async with async_step("[2/4] Verify the partner-list API contract"):
-        assert resp.status_code == 200, f"Expected body statusCode 200, got {resp.status_code}"
-        logger.info("CHECK status = 200 → OK (request authorized + succeeded)")
-
-        assert isinstance(resp.data, list), "`data` must be a list"
-        assert resp.total is not None and resp.total >= 0, "`total` must be a non-negative integer"
-        assert resp.message, "`message` should be present"
-        logger.info(
-            "CHECK envelope → OK (data=list, total={}, message='{}')", resp.total, resp.message
+    async with async_step("[2/4] Verify the partner-list API contract") as s:
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("data", "<list>", type(resp.data).__name__, ok=isinstance(resp.data, list))
+        s.check(
+            "total",
+            "<non-negative int>",
+            resp.total,
+            ok=resp.total is not None and resp.total >= 0,
         )
+        s.check("message", "<present>", resp.message, ok=bool(resp.message))
+        s.check("page size", f"<= limit {limit}", len(resp.data), ok=len(resp.data) <= limit)
 
-        assert len(resp.data) <= limit, (
-            f"page size {len(resp.data)} must not exceed requested limit {limit}"
-        )
-        logger.info("CHECK pagination → OK (returned {} ≤ limit {})", len(resp.data), limit)
-
-    async with async_step("[3/4] Verify data integrity + SA filtering"):
+    async with async_step("[3/4] Verify data integrity + SA filtering") as s:
         if not resp.data:
             logger.warning(
-                "CHECK filters/data — SKIPPED: staging has 0 partners (data-dependent). "
+                "filters/data SKIPPED: staging has 0 partners (data-dependent). "
                 "Seed partners to assert filtering actually restricts results."
             )
         else:
-            for p in resp.data:
-                assert isinstance(p, dict) and p, "each partner must be a non-empty object"
+            malformed = [p for p in resp.data if not (isinstance(p, dict) and p)]
+            s.check(
+                f"{len(resp.data)} partner objects",
+                "<all non-empty objects>",
+                f"{len(malformed)} malformed" if malformed else "<all non-empty objects>",
+                ok=not malformed,
+            )
             ids = [p.get("id") or p.get("_id") for p in resp.data]
             if all(ids):
-                assert len(ids) == len(set(ids)), "partner ids must be unique (no duplicate rows)"
-            logger.info(
-                "CHECK data integrity → OK ({} well-formed partner object(s))", len(resp.data)
-            )
+                s.check(
+                    "partner ids",
+                    "<unique, no duplicate rows>",
+                    f"{len(ids)} rows / {len(set(ids))} distinct",
+                    ok=len(ids) == len(set(ids)),
+                )
 
-    async with async_step("[4/4] Verify SA isolation / no cross-partner leakage"):
+    async with async_step("[4/4] Verify SA isolation / no cross-partner leakage") as s:
         if not resp.data:
-            logger.warning(
-                "CHECK isolation — SKIPPED: no partner data to verify cross-partner leakage."
-            )
+            logger.warning("isolation SKIPPED: no partner data to verify cross-partner leakage.")
         else:
-            logger.info(
-                "CHECK isolation → OK (SA-scoped directory returned {} partner(s); "
-                "deep cross-partner audit applies once multi-partner data exists)",
-                resp.total,
-            )
+            # Recorded, not asserted: deep cross-partner audit applies once multi-partner data exists.
+            s.check("SA-scoped directory total", "<recorded>", resp.total, ok=True)
 
     logger.info("RESULT: {} partner(s) in directory", resp.total)
 
@@ -128,34 +127,31 @@ async def test_partner_api_partner_account_management_002(sa_partners_client, cr
         if partner_id:
             created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
 
-    async with async_step("[2/5] Verify the create-partner contract (accepted + persisted)"):
-        assert resp.status_code == 200, f"Expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should confirm the creation"
-        logger.info("CHECK create accepted → OK (HTTP 201, message='{}')", resp.message)
-
-        assert partner_id, "created partner must have a server-assigned id (_id)"
-        assert resp.data.get("code"), (
-            "created partner must have a generated `code` (e.g. PAR-xxxxxx)"
+    async with async_step("[2/5] Verify the create-partner contract (accepted + persisted)") as s:
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("message", "<confirms the creation>", resp.message, ok=bool(resp.message))
+        s.check("_id", "<assigned by server>", partner_id, ok=bool(partner_id))
+        s.check(
+            "code",
+            "<generated, e.g. PAR-xxxxxx>",
+            resp.data.get("code"),
+            ok=bool(resp.data.get("code")),
         )
-        logger.info("CHECK persisted → OK (id={}, code={})", partner_id, resp.data.get("code"))
+        assert partner_id, "created partner must have a server-assigned id (_id)"  # GET below
 
-    async with async_step("[3/5] Verify the created record matches the request"):
-        assert resp.data.get("name") == payload["name"], "stored name must match the request"
-        assert resp.data.get("email") == payload["email"], "stored email must match the request"
-        assert resp.data.get("type") == payload["type"], "stored type must match the request"
-        logger.info("CHECK echo → OK (name/email/type stored as sent)")
+    async with async_step("[3/5] Verify the created record matches the request") as s:
+        s.check_echo(payload, resp.data, ("name", "email", "type"))
 
-    async with async_step("[4/5] Verify the new partner starts in 'pending' status"):
-        assert resp.data.get("status") == "pending", (
-            f"new partner must start pending, got status={resp.data.get('status')!r}"
-        )
-        logger.info("CHECK lifecycle → OK (status='pending' — awaits SA activation)")
+    async with async_step("[4/5] Verify the new partner starts in 'pending' status") as s:
+        # 'pending' awaits SA activation.
+        s.check("status", "pending", resp.data.get("status"))
 
-    async with async_step("[5/5] Verify the partner is retrievable via GET /v1/sa/partners/{id}"):
+    async with async_step(
+        "[5/5] Verify the partner is retrievable via GET /v1/sa/partners/{id}"
+    ) as s:
         fetched = await sa_partners_client.get_partner(partner_id)
-        assert fetched.partner_id == partner_id, "GET by id must return the same partner"
-        assert fetched.data.get("status") == "pending", "fetched partner must also be pending"
-        logger.info("CHECK retrievable → OK (GET by id returns the pending partner)")
+        s.check("_id after GET", partner_id, fetched.partner_id)
+        s.check("status after GET", "pending", fetched.data.get("status"))
 
     logger.info("RESULT: created pending partner {} (id={})", resp.data.get("code"), partner_id)
 
@@ -181,34 +177,38 @@ async def test_partner_api_partner_account_management_003(sa_partners_client, se
         created = await seeded_partner(payload=payload)
         partner_id = created.partner_id
         assert created.data.get("status") == "pending", "precondition: partner must start pending"
-        logger.info("CHECK precondition → OK (partner {} is pending)", created.data.get("code"))
+        logger.info("SETUP: partner {} is pending", created.data.get("code"))
 
     async with async_step(f"[1/4] Call API: POST /v1/sa/partners/{partner_id}/approve"):
         resp = await sa_partners_client.approve_partner(partner_id)
 
-    async with async_step("[2/4] Verify the approve call is accepted"):
-        assert resp.status_code == 200, f"Expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should confirm the approval"
-        assert resp.partner_id == partner_id, "approve must act on the same partner"
-        logger.info("CHECK approve accepted → OK (HTTP 201, message='{}')", resp.message)
+    async with async_step("[2/4] Verify the approve call is accepted") as s:
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("message", "<confirms the approval>", resp.message, ok=bool(resp.message))
+        s.check("_id acted on", partner_id, resp.partner_id)
 
-    async with async_step("[3/4] Verify status flipped to 'active' and approval event recorded"):
-        assert resp.data.get("status") == "active", (
-            f"approved partner must be active, got status={resp.data.get('status')!r}"
+    async with async_step(
+        "[3/4] Verify status flipped to 'active' and approval event recorded"
+    ) as s:
+        s.check("status", "active", resp.data.get("status"))
+        s.check(
+            "approvedAt",
+            "<stamped>",
+            resp.data.get("approvedAt"),
+            ok=bool(resp.data.get("approvedAt")),
         )
-        assert resp.data.get("approvedAt"), "approval event must stamp `approvedAt`"
-        assert resp.data.get("approvedBy"), "approval event must record `approvedBy`"
-        logger.info(
-            "CHECK transition → OK (status='active', approvedBy='{}', approvedAt set)",
+        s.check(
+            "approvedBy",
+            "<recorded>",
             resp.data.get("approvedBy"),
+            ok=bool(resp.data.get("approvedBy")),
         )
 
-    async with async_step("[4/4] Verify the active status persisted via GET /v1/sa/partners/{id}"):
+    async with async_step(
+        "[4/4] Verify the active status persisted via GET /v1/sa/partners/{id}"
+    ) as s:
         fetched = await sa_partners_client.get_partner(partner_id)
-        assert fetched.data.get("status") == "active", (
-            "fetched partner must be active after approval"
-        )
-        logger.info("CHECK persisted → OK (GET by id returns status='active')")
+        s.check("status after GET", "active", fetched.data.get("status"))
 
     logger.info("RESULT: partner {} approved (pending → active)", resp.data.get("code"))
 
@@ -236,17 +236,17 @@ async def test_partner_api_partner_account_management_004(sa_partners_client, se
         reason = f"QA-AUTO decline reason for {code}"  # unique → findable in audit log
         logger.info("SETUP: pending partner {} created; decline reason='{}'", code, reason)
 
-    async with async_step("[1/3] Decline the partner WITH a reason"):
+    async with async_step("[1/3] Decline the partner WITH a reason") as s:
         resp = await sa_partners_client.deactivate_partner(pid, reason=reason)
         status = resp.json().get("data", {}).get("status")
-        assert status not in ("pending", "active"), (
-            f"declined partner must leave pending/active, got status={status!r}"
-        )
-        logger.info(
-            "CHECK decline accepted → OK (HTTP {}, status now '{}')", resp.status_code, status
+        s.check(
+            "status",
+            "<left pending/active>",
+            status,
+            ok=status not in ("pending", "active"),
         )
 
-    async with async_step("[2/3] Verify the decline reason is recorded in the audit log"):
+    async with async_step("[2/3] Verify the decline reason is recorded in the audit log") as s:
         found = None
         for attempt in range(1, 4):  # audit write may be eventually consistent
             logs = await sa_partners_client.list_audit_logs(limit=50)
@@ -255,33 +255,33 @@ async def test_partner_api_partner_account_management_004(sa_partners_client, se
                 break
             logger.info("audit log not visible yet (attempt {}/3), retrying…", attempt)
             await asyncio.sleep(1)
-        assert found, (
-            "decline reason not found in SA audit logs — confirm with BE whether the "
-            "reason is persisted to the audit trail"
+        # Confirm with BE whether the reason is persisted to the audit trail.
+        s.check(
+            "decline reason in the SA audit log",
+            "<logged>",
+            found.get("action") if found else "<not found after 3 attempts>",
+            ok=bool(found),
         )
-        logger.info("CHECK audit → OK (reason logged; action='{}')", found.get("action"))
 
-    async with async_step("[3/3] Enforce mandatory reason (no / blank reason must be rejected)"):
+    gaps: list[str] = []
+    async with async_step(
+        "[3/3] Enforce mandatory reason (no / blank reason must be rejected)", soft=gaps
+    ) as s:
         # "Mandatory + non-empty" = cover all three invalid shapes, not just absent.
-        invalid_reasons = [("absent", None), ("empty string", ""), ("whitespace", "   ")]
-        gaps: list[str] = []
-        for label, bad in invalid_reasons:
+        for label, bad in (("absent", None), ("empty string", ""), ("whitespace", "   ")):
             victim = await seeded_partner()  # one per case; the fixture binds each id
             r = await sa_partners_client.deactivate_partner(
                 victim.partner_id, reason=bad, expected_status=None
             )
-            if r.status_code in (400, 422):
-                logger.info("CHECK reason '{}' → OK (rejected {})", label, r.status_code)
-            else:
-                gaps.append(f"{label}: got {r.status_code}")
-                logger.error(
-                    "CHECK reason '{}' → FAIL (got {}, expected 400/422)", label, r.status_code
-                )
-        assert not gaps, (
-            "decline accepted with no/blank reason (reason not enforced): "
-            + "; ".join(gaps)
-            + " — confirm with BE whether reason should be mandatory + non-empty"
-        )
+            s.check(
+                f"HTTP status (reason {label})",
+                "400/422 (rejected)",
+                r.status_code,
+                ok=r.status_code in (400, 422),
+            )
+
+    # Confirm with BE whether reason should be mandatory + non-empty.
+    assert not gaps, "decline accepted with no/blank reason:\n  - " + "\n  - ".join(gaps)
 
     logger.info("RESULT: partner {} declined; mandatory-reason + audit-log checks complete", code)
 
@@ -328,46 +328,46 @@ async def test_partner_api_partner_account_management_005(sa_partners_client, se
         logger.info("SETUP: partner {} at tier 'registered'", code)
 
     # Walk every valid tier (upgrades): registered → select → advanced → premier.
-    async with async_step("[1/4] Upgrade through all tiers: registered→select→advanced→premier"):
+    async with async_step(
+        "[1/4] Upgrade through all tiers: registered→select→advanced→premier"
+    ) as s:
         for tier in ("select", "advanced", "premier"):
             resp = await sa_partners_client.change_tier(
                 pid, tier=tier, reason=f"QA-AUTO up {tier} {code}"
             )
-            assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-            assert resp.data.get("tier") == tier, (
-                f"tier must change to {tier!r}, got {resp.data.get('tier')!r}"
-            )
-            logger.info("CHECK upgrade → OK (now '{}')", tier)
+            s.check(f"body statusCode (→ {tier})", 200, resp.status_code)
+            s.check(f"tier (→ {tier})", tier, resp.data.get("tier"))
 
-    async with async_step("[2/4] Verify upgrade event recorded with before/after + reason"):
+    async with async_step("[2/4] Verify upgrade event recorded with before/after + reason") as s:
         ev = await _find_tier_event(f"QA-AUTO up premier {code}")
-        assert ev, "no tier-changed event found for advanced→premier"
+        s.check("tier-changed event (advanced→premier)", "<found>", ev, ok=bool(ev))
+        assert ev, "no tier-changed event found for advanced→premier"  # fields read below
         before, after = (ev.get("before") or {}).get("tier"), (ev.get("after") or {}).get("tier")
-        assert (before, after) == ("advanced", "premier"), (
-            f"event must record advanced→premier, got {before!r}→{after!r}"
+        s.check("event before→after", "advanced→premier", f"{before}→{after}")
+        s.check(
+            "event reason",
+            "<recorded>",
+            (ev.get("after") or {}).get("reason"),
+            ok=bool((ev.get("after") or {}).get("reason")),
         )
-        assert (ev.get("after") or {}).get("reason"), "event must record the change reason"
-        logger.info("CHECK upgrade event → OK ({} → {}, reason logged)", before, after)
 
     # Downgrade must ALSO emit an event (TC endpoint = "upgrade OR downgrade").
-    async with async_step("[3/4] Downgrade premier → select emits an event"):
+    async with async_step("[3/4] Downgrade premier → select emits an event") as s:
         down_reason = f"QA-AUTO down select {code}"
         resp = await sa_partners_client.change_tier(pid, tier="select", reason=down_reason)
-        assert resp.status_code == 200 and resp.data.get("tier") == "select", (
-            f"downgrade must set tier 'select', got {resp.data.get('tier')!r}"
-        )
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("tier", "select", resp.data.get("tier"))
         ev = await _find_tier_event(down_reason)
-        assert ev, "no tier-changed event found for the downgrade"
+        s.check("tier-changed event (downgrade)", "<found>", ev, ok=bool(ev))
+        assert ev, "no tier-changed event found for the downgrade"  # fields read below
         before, after = (ev.get("before") or {}).get("tier"), (ev.get("after") or {}).get("tier")
-        assert (before, after) == ("premier", "select"), (
-            f"downgrade event must record premier→select, got {before!r}→{after!r}"
-        )
-        logger.info("CHECK downgrade event → OK (premier → select)")
+        s.check("event before→after", "premier→select", f"{before}→{after}")
 
-    async with async_step("[4/4] Verify the final tier persisted via GET /v1/sa/partners/{id}"):
+    async with async_step(
+        "[4/4] Verify the final tier persisted via GET /v1/sa/partners/{id}"
+    ) as s:
         fetched = await sa_partners_client.get_partner(pid)
-        assert fetched.data.get("tier") == "select", "fetched partner must have tier 'select'"
-        logger.info("CHECK persisted → OK (GET returns tier='select')")
+        s.check("tier after GET", "select", fetched.data.get("tier"))
 
     logger.info(
         "RESULT: partner {} tier upgrades (select/advanced/premier) + downgrade emit events", code
@@ -417,29 +417,26 @@ async def test_partner_api_partner_account_management_012(sa_partners_client):
 
     failures: list[str] = []
     for idx, (label, payload, field) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject invalid create: {label}"):
+        async with async_step(
+            f"[{idx}/{len(cases)}] Reject invalid create: {label}", soft=failures
+        ) as s:
             resp = await sa_partners_client.raw_create_partner(payload)
-
-            if resp.status_code != 400:
-                failures.append(f"{label}: expected 400, got {resp.status_code}")
-                logger.error("CHECK {} → FAIL (status {}, expected 400)", label, resp.status_code)
-                continue
-
-            body = resp.json()
+            body = resp.json() if resp.status_code == 400 else {}
             message = str(body.get("message") or body.get("error") or "")
-            has_field = field.lower() in message.lower()
-            no_record = not body.get("data")
-
-            if has_field and no_record:
-                logger.info("CHECK {} → OK (400, error mentions '{}', no record)", label, field)
-            else:
-                detail = []
-                if not has_field:
-                    detail.append(f"error msg missing field '{field}': {message!r}")
-                if not no_record:
-                    detail.append("a record was created (data is not empty)")
-                failures.append(f"{label}: " + "; ".join(detail))
-                logger.error("CHECK {} → FAIL ({})", label, "; ".join(detail))
+            s.check("HTTP status", 400, resp.status_code)
+            if resp.status_code == 400:
+                s.check(
+                    "error message",
+                    f"names the field {field!r}",
+                    message,
+                    ok=field.lower() in message.lower(),
+                )
+                s.check(
+                    "record created",
+                    "<none (data empty)>",
+                    body.get("data") or "<none>",
+                    ok=not body.get("data"),
+                )
 
     assert not failures, "Validation gaps found:\n  - " + "\n  - ".join(failures)
     logger.info("RESULT: all {} invalid payload(s) correctly rejected with 400", len(cases))
@@ -467,15 +464,14 @@ async def test_partner_api_partner_account_management_011(sa_partners_client):
     for idx, (label, params) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject invalid pagination: {label}", soft=gaps
-        ):
+        ) as s:
             r = await sa_partners_client.raw_list_partners(**params)
-            if 400 <= r.status_code < 500:
-                logger.info("CHECK {} → OK (rejected {}, no 5xx)", label, r.status_code)
-            else:
-                gaps.append(f"{label}: got {r.status_code}")
-                logger.error(
-                    "CHECK {} → FAIL (got {}, expected 4xx, must never 5xx)", label, r.status_code
-                )
+            s.check(
+                "HTTP status",
+                "4xx (rejected, never 5xx)",
+                r.status_code,
+                ok=400 <= r.status_code < 500,
+            )
 
     assert not gaps, (
         "invalid pagination not rejected (must be 4xx, never 5xx):\n  - " + "\n  - ".join(gaps)
@@ -519,20 +515,11 @@ async def test_partner_api_partner_account_management_013(sa_partners_client, se
     for idx, (label, pid, want_status, hint) in enumerate(illegal, start=1):
         async with async_step(
             f"[{idx}/{len(illegal)}] Reject approve: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_partners_client.raw_approve_partner(pid)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, (
         "approve negative-case gaps:\n  - "
@@ -563,36 +550,25 @@ async def test_partner_api_partner_account_management_014(sa_partners_client, se
     ]
     gaps: list[str] = []
     for idx, (label, pid, want_status, hint) in enumerate(illegal, start=1):
-        async with async_step(f"[{idx}/3] Reject deactivate: {label} → {want_status}", soft=gaps):
+        async with async_step(
+            f"[{idx}/3] Reject deactivate: {label} → {want_status}", soft=gaps
+        ) as s:
             r = await sa_partners_client.deactivate_partner(pid, reason="x", expected_status=None)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     async with async_step(
         "[3/3] Deactivating an already-suspended partner (idempotency observation)", soft=gaps
-    ):
+    ) as s:
         p = await seeded_partner()
         await sa_partners_client.deactivate_partner(p.partner_id, reason="first")
         r = await sa_partners_client.deactivate_partner(
             p.partner_id, reason="again", expected_status=None
         )
         status = r.json().get("data", {}).get("status")
-        assert r.status_code < 500, f"repeat deactivate must not 5xx, got {r.status_code}"
-        logger.info(
-            "CHECK repeat deactivate → status {} (partner status='{}') — idempotent no-op observed",
-            r.status_code,
-            status,
-        )
+        s.check("HTTP status (repeat)", "< 500", r.status_code, ok=r.status_code < 500)
+        s.check("partner status", "<recorded>", status, ok=True)
 
     assert not gaps, (
         "deactivate negative-case gaps:\n  - "
@@ -637,20 +613,11 @@ async def test_partner_api_partner_account_management_015(sa_partners_client, se
     for idx, (label, target, tier, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject change-tier: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_partners_client.raw_change_tier(target, tier=tier)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, (
         "change-tier negative-case gaps:\n  - "
@@ -662,7 +629,7 @@ async def test_partner_api_partner_account_management_015(sa_partners_client, se
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_account_management_010(sa_partners_client, seeded_partner):
+async def test_partner_api_partner_account_management_010(sa_partners_client, settings):
     """PARTNER_API_PARTNER_ACCOUNT_MANAGEMENT_010: certification earned - granted, listed, and event published.
 
     Granting a certification to a partner user (POST /v1/sa/partner-users/{userId}/
@@ -675,33 +642,50 @@ async def test_partner_api_partner_account_management_010(sa_partners_client, se
     cert_type = "sales_certified"
 
     async with async_step("Setup: create a partner + invite a portal user"):
-        partner = await seeded_partner()
-        pid = partner.partner_id
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(pid))
-        user_id = invited.data.get("userId")
-        assert user_id, "precondition: partner user must be invited (userId present)"
-        logger.info("SETUP: partner {} + user {} ready", partner.data.get("code"), user_id)
+        # A fixed test member, not a fresh invitee: staging caps invites at 50 per
+        # caller per 24 h. Any active 'sales_certified' left by an earlier run is revoked first.
+        member, user_id = await member_without_cert(sa_partners_client, settings, "sales_certified")
+        pid = member.partner_id
+        logger.info("SETUP: partner {} + user {} ready", pid, user_id)
 
-    async with async_step("[1/3] Grant certification (certification earned)"):
+    async with async_step("[1/3] Grant certification (certification earned)") as s:
         resp = await sa_partners_client.grant_certification(
             user_id, certification_type=cert_type, score=95
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.data.get("certificationType") == cert_type, "stored cert type must match"
-        assert resp.data.get("status") == "active", "granted cert must be 'active'"
-        assert resp.data.get("earnedAt") and resp.data.get("expiresAt"), (
-            "cert must record earnedAt + expiresAt"
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("certificationType", cert_type, resp.data.get("certificationType"))
+        s.check("status", "active", resp.data.get("status"))
+        s.check(
+            "earnedAt + expiresAt",
+            "<both recorded>",
+            f"earnedAt={resp.data.get('earnedAt')!r}, expiresAt={resp.data.get('expiresAt')!r}",
+            ok=bool(resp.data.get("earnedAt") and resp.data.get("expiresAt")),
         )
-        logger.info("CHECK granted → OK (type={}, status=active, earned+expires set)", cert_type)
 
-    async with async_step("[2/3] Verify the cert appears in the partner's certification list"):
-        certs = await sa_partners_client.list_partner_certifications(pid)
-        match = next((c for c in certs.data if c.get("certificationType") == cert_type), None)
-        assert match, f"granted cert '{cert_type}' must appear in the partner cert list"
-        assert match.get("userId") == user_id, "listed cert must belong to the invited user"
-        logger.info("CHECK listed → OK ({} cert(s) for partner)", len(certs.data))
+    async with async_step("[2/3] Verify the cert appears in the partner's certification list") as s:
+        certs = await sa_partners_client.list_partner_certifications(
+            pid, limit=100, status="active"
+        )
+        # The partner and the member are shared: other users hold the same type, and the
+        # member keeps the revoked records of earlier runs. The grant above is the ACTIVE one.
+        match = next(
+            (
+                c
+                for c in certs.data
+                if c.get("certificationType") == cert_type
+                and c.get("userId") == user_id
+                and c.get("status") == "active"
+            ),
+            None,
+        )
+        s.check(
+            f"user {user_id}'s active {cert_type!r} cert in the partner cert list",
+            "<listed>",
+            f"{len(certs.data)} cert(s), match={bool(match)}",
+            ok=bool(match),
+        )
 
-    async with async_step("[3/3] Verify a 'partner.certification.granted' event is recorded"):
+    async with async_step("[3/3] Verify a 'partner.certification.granted' event is recorded") as s:
         found = None
         for attempt in range(1, 4):
             logs = await sa_partners_client.list_audit_logs(limit=50)
@@ -717,10 +701,18 @@ async def test_partner_api_partner_account_management_010(sa_partners_client, se
                 break
             logger.info("cert event not visible yet (attempt {}/3), retrying…", attempt)
             await asyncio.sleep(1)
-        assert found, "no 'partner.certification.granted' event found in audit log"
-        after = found.get("after") or {}
-        assert after.get("certificationType") == cert_type, "event must record the cert type"
-        logger.info("CHECK event → OK (action='{}', type recorded)", found.get("action"))
+        s.check(
+            "partner.certification.granted audit event",
+            "<found>",
+            found.get("action") if found else "<not found after 3 attempts>",
+            ok=bool(found),
+        )
+        assert found, "no 'partner.certification.granted' event found in audit log"  # read below
+        s.check(
+            "event.after.certificationType",
+            cert_type,
+            (found.get("after") or {}).get("certificationType"),
+        )
 
     logger.info(
         "RESULT: certification '{}' earned, listed, and event published (tier re-eval is downstream)",
@@ -730,7 +722,7 @@ async def test_partner_api_partner_account_management_010(sa_partners_client, se
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_account_management_020(sa_partners_client, seeded_partner):
+async def test_partner_api_partner_account_management_020(sa_partners_client, settings):
     """PARTNER_API_PARTNER_ACCOUNT_MANAGEMENT_020: grant certification invalid input - rejected with the correct code.
 
     Negative counterpart of _010. Granting a certification must reject invalid input
@@ -745,11 +737,9 @@ async def test_partner_api_partner_account_management_020(sa_partners_client, se
     BE returns the correct code (confirm with BE). Same root cause as the deals get-by-id gap.
     """
     async with async_step("Setup: create a partner + invite a portal user (valid userId)"):
-        partner = await seeded_partner()
-        pid = partner.partner_id
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(pid))
-        user_id = invited.data.get("userId")
-        assert user_id, "precondition: partner user must be invited"
+        # A fixed test member, not a fresh invitee: staging caps invites at 50 per
+        # caller per 24 h. Any active 'sales_certified' left by an earlier run is revoked first.
+        member, user_id = await member_without_cert(sa_partners_client, settings, "sales_certified")
         logger.info("SETUP: user {} ready", user_id)
 
     # (label, target userId, certificationType to send, expected_status, expected message hint)
@@ -763,20 +753,11 @@ async def test_partner_api_partner_account_management_020(sa_partners_client, se
     for idx, (label, target, ctype, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject grant-cert: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await sa_partners_client.raw_grant_certification(target, certification_type=ctype)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, (
         "grant-cert negative-case gaps:\n  - "
@@ -803,29 +784,28 @@ async def test_partner_api_partner_account_management_021(sa_partners_client, se
             "SETUP: partner {} created with email '{}'", first.data.get("code"), payload["email"]
         )
 
-    async with async_step("[1/2] Re-create with the SAME email → 400 duplicate"):
+    async with async_step("[1/2] Re-create with the SAME email → 400 duplicate") as s:
         r = await sa_partners_client.raw_create_partner(payload, expected_status=None)
-        assert r.status_code == 400, (
-            f"duplicate email must be rejected with 400, got {r.status_code}"
-        )
         msg = str(r.json().get("message") or "")
-        assert "already exists" in msg.lower(), (
-            f"rejection should explain the email already exists, got message={msg!r}"
-        )
-        logger.info("CHECK duplicate → OK (400, msg~'already exists')")
+        s.check("HTTP status", 400, r.status_code)
+        s.check("message", "contains 'already exists'", msg, ok="already exists" in msg.lower())
 
-    async with async_step("[2/2] No second account was created"):
+    async with async_step("[2/2] No second account was created") as s:
         data = r.json().get("data") or {}
         new_id = data.get("_id") or data.get("id")
-        assert not new_id or new_id == pid, "a rejected duplicate must NOT create a second partner"
-        logger.info("CHECK no-op → OK (no second partner created)")
+        s.check(
+            "partner id in the rejection body",
+            "<none, or the existing partner>",
+            new_id or "<none>",
+            ok=not new_id or new_id == pid,
+        )
 
     logger.info("RESULT: duplicate partner (same email) rejected (400, no second account)")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_account_management_022(sa_partners_client, seeded_partner):
+async def test_partner_api_partner_account_management_022(sa_partners_client, settings):
     """PARTNER_API_PARTNER_ACCOUNT_MANAGEMENT_022: re-grant same certification - must not duplicate (idempotent or 409).
 
     Idempotency / duplicate counterpart of _010 (certification earned). Granting the
@@ -840,53 +820,67 @@ async def test_partner_api_partner_account_management_022(sa_partners_client, se
     2026-10-01) read that as a duplicate — a false positive (BUG-API-001, closed).
     """
     async with async_step("Setup: partner + invited user"):
-        partner = await seeded_partner()
-        pid = partner.partner_id
-        host = await sa_partners_client.invite_partner_user(make_partner_user(pid))
-        uid = host.data.get("userId")
-        assert uid, "precondition: partner user must be invited"
-        logger.info("SETUP: partner {} + user {}", partner.data.get("code"), uid)
+        # A fixed test member, not a fresh invitee: staging caps invites at 50 per
+        # caller per 24 h. Any active 'sales_certified' left by an earlier run is revoked first.
+        member, uid = await member_without_cert(sa_partners_client, settings, "sales_certified")
+        pid = member.partner_id
+        logger.info("SETUP: partner {} + user {}", pid, uid)
 
     cert_type = "sales_certified"
-    async with async_step("[1/3] Grant the certification (first time)"):
+    async with async_step("[1/3] Grant the certification (first time)") as s:
         g1 = await sa_partners_client.grant_certification(
             uid, certification_type=cert_type, score=90
         )
-        assert g1.data.get("status") == "active", "first grant must be active"
-        logger.info("CHECK grant#1 → OK (active, id={})", g1.data.get("_id"))
+        s.check("status", "active", g1.data.get("status"))
 
-    async with async_step("[2/3] Re-grant the SAME certification type"):
+    async with async_step("[2/3] Re-grant the SAME certification type") as s:
         g2 = await sa_partners_client.raw_grant_certification(
             uid, certification_type=cert_type, score=95, expected_status=None
         )
-        assert g2.status_code in (200, 201, 409), (
-            f"re-grant must be a defined outcome (renew 2xx or reject 409), got {g2.status_code}"
+        s.check(
+            "HTTP status",
+            "200/201 (renew) or 409 (reject)",
+            g2.status_code,
+            ok=g2.status_code in (200, 201, 409),
         )
-        logger.info("CHECK re-grant → status {}", g2.status_code)
 
-    async with async_step("[3/3] The user must NOT end up with a duplicate active cert"):
-        lst = await sa_partners_client.list_partner_certifications(pid)
-        same = [c for c in lst.data if c.get("certificationType") == cert_type]
+    async with async_step("[3/3] The user must NOT end up with a duplicate active cert") as s:
+        # The list is oldest-first and this fixed member collects a revoked cert per run: on
+        # 2026-11-03 the new active cert was row 31 of 31, past page 1 (20 rows). Read it all.
+        certs: list[dict] = []
+        for page in range(1, 51):
+            lst = await sa_partners_client.list_partner_certifications(pid, page=page, limit=100)
+            certs += lst.data
+            if len(lst.data) < 100:
+                break
+        same = [
+            c
+            for c in certs
+            if c.get("certificationType") == cert_type
+            and str(c.get("userId") or c.get("partnerUserId") or uid) == uid
+        ]
         active = [c for c in same if c.get("status") == "active"]
-        assert len(active) == 1, (
-            f"re-granting must not duplicate: expected exactly 1 ACTIVE '{cert_type}' cert, "
-            f"got {len(active)} (statuses: {[c.get('status') for c in same]})"
+        s.check(
+            f"ACTIVE {cert_type!r} certs",
+            1,
+            f"{len(active)} (statuses: {[c.get('status') for c in same]})",
+            ok=len(active) == 1,
         )
-        if g2.status_code in (200, 201):  # renewal path: the old cert is superseded, not kept
-            assert active[0].get("score") == 95, (
-                f"the active cert must be the renewed one (score 95), got {active[0].get('score')}"
-            )
+        if g2.status_code in (200, 201) and active:
+            # Renewal path: the old cert is superseded, not kept alongside.
+            s.check("active cert score (the renewed one)", 95, active[0].get("score"))
             old = [c for c in same if c.get("_id") == g1.data.get("_id")]
-            assert old and old[0].get("status") == "revoked", (
-                f"renewal must revoke the first cert, got {[c.get('status') for c in old]}"
+            s.check(
+                "first cert status after renewal",
+                "revoked",
+                old[0].get("status") if old else "<first cert missing>",
+                ok=bool(old) and old[0].get("status") == "revoked",
             )
-            assert old[0].get("revokeReason") == "superseded_by_renewal", (
-                f"the first cert's revokeReason must be 'superseded_by_renewal', "
-                f"got {old[0].get('revokeReason')!r}"
+            s.check(
+                "first cert revokeReason",
+                "superseded_by_renewal",
+                old[0].get("revokeReason") if old else "<first cert missing>",
             )
-        logger.info(
-            "CHECK no-duplicate → OK (1 active '{}' cert; old one revoked by renewal)", cert_type
-        )
 
     logger.info("RESULT: re-grant certification idempotency checked")
 
@@ -920,26 +914,35 @@ async def test_partner_api_partner_account_management_006(sa_deals_client, seede
             sorted(_END_CLIENT_PRICE_FIELDS),
         )
 
-    async with async_step("[1/3] Register the reseller deal (with end-client pricing fields)"):
+    async with async_step("[1/3] Register the reseller deal (with end-client pricing fields)") as s:
         resp = await sa_deals_client.register_deal(payload)
         deal_id = resp.deal_id
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
+        s.check("body statusCode", 200, resp.status_code)
+        # The BE accepts the payload and strips the price fields, so the deal still exists.
+        s.check("_id", "<created>", deal_id, ok=bool(deal_id))
+        s.check("dealType", "reseller", resp.data.get("dealType"))
         assert deal_id, "the reseller deal must still be created (BE accepts + strips)"
-        assert resp.data.get("dealType") == "reseller", "deal must be a reseller deal"
-        logger.info("CHECK registered → OK (HTTP 201, reseller deal id={})", deal_id)
 
-    async with async_step("[2/3] The create response stores NONE of the end-client-price fields"):
+    async with async_step(
+        "[2/3] The create response stores NONE of the end-client-price fields"
+    ) as s:
         leaked = [k for k in _END_CLIENT_PRICE_FIELDS if k in resp.data]
-        assert not leaked, (
-            f"reseller end-client price must not be stored, but the deal kept {leaked}"
+        s.check(
+            f"end-client price fields {sorted(_END_CLIENT_PRICE_FIELDS)}",
+            "<none stored>",
+            leaked or "<none stored>",
+            ok=not leaked,
         )
-        logger.info("CHECK response → OK (none of {} stored)", sorted(_END_CLIENT_PRICE_FIELDS))
 
-    async with async_step("[3/3] A follow-up GET confirms the end-client price is not stored"):
+    async with async_step("[3/3] A follow-up GET confirms the end-client price is not stored") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
         leaked = [k for k in _END_CLIENT_PRICE_FIELDS if k in fetched.data]
-        assert not leaked, f"fetched reseller deal must not carry end-client price, found {leaked}"
-        logger.info("CHECK persisted → OK (GET confirms no end-client price stored)")
+        s.check(
+            "end-client price fields after GET",
+            "<none stored>",
+            leaked or "<none stored>",
+            ok=not leaked,
+        )
 
     logger.info(
         "RESULT: reseller end-client pricing accepted but not persisted (enforced / data-minimized)"
@@ -971,35 +974,45 @@ async def test_partner_api_partner_account_management_016(sa_deals_client, seede
 
     async with async_step(
         "[1/3] Update with a valid field + end-client price → valid field applies, price stripped"
-    ):
+    ) as s:
         r = await sa_deals_client.raw_update_deal(
             deal_id, {"notes": "QA-AUTO update note", **_END_CLIENT_PRICE_FIELDS}
         )
-        assert r.status_code == 200, f"update with a valid field must succeed, got {r.status_code}"
         d = r.json().get("data") or {}
-        assert d.get("notes") == "QA-AUTO update note", "the valid field (notes) must be updated"
         leaked = [k for k in _END_CLIENT_PRICE_FIELDS if k in d]
-        assert not leaked, f"end-client price must not be settable via update, but kept {leaked}"
-        logger.info(
-            "CHECK mixed update → OK (notes updated; price fields {} stripped)",
-            sorted(_END_CLIENT_PRICE_FIELDS),
+        s.check("HTTP status", 200, r.status_code)
+        s.check("notes (the valid field)", "QA-AUTO update note", d.get("notes"))
+        s.check(
+            f"end-client price fields {sorted(_END_CLIENT_PRICE_FIELDS)}",
+            "<stripped>",
+            leaked or "<stripped>",
+            ok=not leaked,
         )
 
     async with async_step(
         "[2/3] Update with ONLY end-client price fields → 400 (not a recognized editable field)"
-    ):
+    ) as s:
         r = await sa_deals_client.raw_update_deal(deal_id, dict(_END_CLIENT_PRICE_FIELDS))
         msg = str(r.json().get("message") or "")
-        assert r.status_code == 400 and "no editable fields" in msg.lower(), (
-            f"price-only update must be rejected 400 'No editable fields provided', got {r.status_code} {msg!r}"
+        s.check("HTTP status", 400, r.status_code)
+        s.check(
+            "message",
+            "contains 'No editable fields provided'",
+            msg,
+            ok="no editable fields" in msg.lower(),
         )
-        logger.info("CHECK price-only update → OK (400 'No editable fields provided')")
 
-    async with async_step("[3/3] GET confirms: notes update persisted, no end-client price stored"):
+    async with async_step(
+        "[3/3] GET confirms: notes update persisted, no end-client price stored"
+    ) as s:
         fetched = await sa_deals_client.get_deal(deal_id)
-        assert fetched.data.get("notes") == "QA-AUTO update note", "the notes update must persist"
         leaked = [k for k in _END_CLIENT_PRICE_FIELDS if k in fetched.data]
-        assert not leaked, f"fetched deal must not carry end-client price, found {leaked}"
-        logger.info("CHECK persisted → OK (notes updated, no end-client price stored)")
+        s.check("notes after GET", "QA-AUTO update note", fetched.data.get("notes"))
+        s.check(
+            "end-client price fields after GET",
+            "<none stored>",
+            leaked or "<none stored>",
+            ok=not leaked,
+        )
 
     logger.info("RESULT: reseller end-client price cannot be set via update (stripped / 400)")

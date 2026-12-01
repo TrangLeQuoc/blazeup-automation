@@ -62,10 +62,11 @@ async def test_partner_ui_partner_portal_shell_002(make_partner_page, request):
             continue
         logger.info("Page [{}] PASSED (nav={}, overflow<= {}px)", section, nav_count, OVERFLOW_TOL)
 
-    # Exercise navigation at mobile: tap a sidebar link and confirm it routes.
-    logger.log("STEP", "Exercise mobile nav: tap sidebar link → 'commissions'")
+    # Exercise navigation at mobile: open the off-canvas menu, tap a link, confirm it routes.
+    logger.log("STEP", "Exercise mobile nav: Open menu → tap sidebar link → 'commissions'")
     await shell.open("dashboard")
     await shell.wait_ready("dashboard")
+    await shell.open_mobile_menu()
     link = shell.nav_link("commissions")
     await link.click(timeout=15_000)
     await shell.wait_ready("commissions")

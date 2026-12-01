@@ -26,7 +26,7 @@ from loguru import logger
 
 from utils.data_factory import make_partner_user, unique_email
 from utils.log_helper import async_step
-from utils.partner_portal import mint_partner_session, partner_login, portal_client
+from utils.partner_portal import fixed_member_session, partner_login, portal_client
 
 # The exact text the controller returns for every outcome (partner-auth.controller.ts:40).
 _GENERIC = "If an account exists for that email, we've sent password-reset instructions."
@@ -47,57 +47,45 @@ async def test_partner_api_auth_access_control_010(sa_partners_client, settings,
     Also asserts the response is the fixed generic message and carries no credential material —
     a reset endpoint that echoed the new password would be worse than useless.
 
-    Precondition: an ACTIVE partner and a THROWAWAY user on it. Spends ONE call against the
-    per-IP rate budget.
+    Precondition: a fixed test member (the Sales member of ``test_members.run_on``), reset by SA
+    and signed in — its password is reset again by the next test that uses it, so rotating it
+    here costs nothing. Spends ONE call against the per-IP rate budget.
     """
-    async with async_step("[1/4] Setup: an active partner + a throwaway user"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
-
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(partner_id))
-        victim = invited.data
-        email, old_password = victim.get("email"), victim.get("tempPassword")
-        assert email and old_password, f"invite did not return usable creds: {victim}"
+    async with async_step("[1/4] Setup: a fixed test member, reset by SA"):
+        member = await fixed_member_session(sa_partners_client, settings, role="sales")
+        created_resources.add(member.portal.close)
+        email, old_password = member.email, member.password
 
         anon = portal_client(settings)
         created_resources.add(anon.close)
-        logger.info("SETUP: partner={} throwaway user={}", partner_id, email)
+        logger.info("SETUP: test member={}", email)
 
-    async with async_step("[2/4] Baseline: the current password authenticates"):
+    async with async_step("[2/4] Baseline: the current password authenticates") as s:
+        # A failure here means the fixture is broken, not the endpoint under test.
         resp = await partner_login(anon, email, old_password)
-        assert resp.status_code == 200, (
-            f"the invited user cannot log in with its own tempPassword (HTTP "
-            f"{resp.status_code}) — the fixture is broken, not the endpoint under test"
-        )
-        logger.info("CHECK baseline login → 200 → OK")
+        s.check("HTTP status (login, current password)", 200, resp.status_code)
 
-    async with async_step("[3/4] Request the reset → generic message, nothing leaked"):
+    async with async_step("[3/4] Request the reset → generic message, nothing leaked") as s:
         resp = await anon.forgot_password(email)
-        body = resp.json()
-        assert body.get("message") == _GENERIC, (
-            f"expected the fixed generic message, got {body.get('message')!r}. Any wording that "
-            "varies with the outcome turns this endpoint into a user-enumeration oracle"
-        )
+        # Wording that varies with the outcome would be a user-enumeration oracle.
+        s.check("message", _GENERIC, resp.json().get("message"))
         # The generic message legitimately contains the word "password", so look for the
         # things that would actually be a leak: the new credential, or a session token.
         text = resp.text.lower()
-        for secret in ("temppassword", "accesstoken", "refreshtoken", "newpassword"):
-            assert secret not in text, (
-                f"the reset response carries {secret!r} — the new credential must go to the "
-                f"mailbox, never back to the caller: {resp.text[:200]}"
-            )
-        logger.info("CHECK reset accepted, generic message, nothing leaked → OK")
+        leaked = [
+            k for k in ("temppassword", "accesstoken", "refreshtoken", "newpassword") if k in text
+        ]
+        s.check("credential keys in body", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[4/4] The OLD password must stop working — the effect"):
+    async with async_step("[4/4] The OLD password must stop working — the effect") as s:
+        # Still 200 = not rotated: whoever knew the old password keeps access.
         resp = await partner_login(anon, email, old_password)
-        assert resp.status_code != 200, (
-            f"the old password still authenticates (HTTP {resp.status_code}) after a reset was "
-            "requested. The credential was NOT rotated, so anyone who knew the old password "
-            "keeps access even though the user was told a reset was sent — and the new password "
-            "is in an inbox the user may never read"
+        s.check(
+            "HTTP status (login, old password)",
+            "!= 200 (rotated)",
+            resp.status_code,
+            ok=resp.status_code != 200,
         )
-        logger.info("CHECK old password no longer authenticates → {} → OK", resp.status_code)
 
     logger.info("RESULT: forgot-password verified by effect — credential rotated, nothing leaked")
 
@@ -121,72 +109,59 @@ async def test_partner_api_auth_access_control_011(sa_partners_client, settings,
 
     All cases run and failures are collected.
     """
-    async with async_step("[1/4] Setup: an active partner + a throwaway user"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
-
-        invited = await sa_partners_client.invite_partner_user(make_partner_user(partner_id))
-        known_email = invited.data.get("email")
-        assert known_email, "invite did not return an email"
+    async with async_step("[1/4] Setup: a registered address (a fixed test member)"):
+        # The Finance member, NOT the Sales one _010 uses: step 4 spends this address's
+        # per-email reset budget on purpose.
+        member = await fixed_member_session(sa_partners_client, settings, role="finance")
+        created_resources.add(member.portal.close)
+        known_email = member.email
         anon = portal_client(settings)
         created_resources.add(anon.close)
-        logger.info("SETUP: partner={} known user={}", partner_id, known_email)
+        logger.info("SETUP: known user={}", known_email)
 
     gaps: list[str] = []
 
-    async with async_step("[2/4] A malformed email → 400 from DTO validation", soft=gaps):
+    async with async_step("[2/4] A malformed email → 400 from DTO validation", soft=gaps) as s:
         resp = await anon.forgot_password("not-an-email", expected_status=None)
-        if resp.status_code != 400:
-            gaps.append(f"email='not-an-email' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed email → 400 → OK")
+        s.check("HTTP status (email=not-an-email)", 400, resp.status_code)
 
     async with async_step(
         "[3/4] An unknown email is indistinguishable from a registered one", soft=gaps
-    ):
+    ) as s:
+        # Any observable difference reveals which addresses have accounts.
         unknown = unique_email()
         known = await anon.forgot_password(known_email, expected_status=None)
         stranger = await anon.forgot_password(unknown, expected_status=None)
         if 429 in (known.status_code, stranger.status_code):
-            gaps.append(
-                "UNPROVEN: the per-IP rate limit (20 / 15 min) was already exhausted before this "
-                "step, so the two responses could not be compared. Re-run in 15 minutes"
+            # UNPROVEN: the per-IP budget (20 / 15 min) was exhausted before this step.
+            s.check(
+                "comparison",
+                "<both answered, not 429>",
+                "UNPROVEN: per-IP rate limit exhausted — re-run in 15 minutes",
+                ok=False,
             )
         else:
-            if known.status_code != stranger.status_code:
-                gaps.append(
-                    f"a registered email answers {known.status_code} but an unknown one answers "
-                    f"{stranger.status_code} — the status code alone reveals which addresses "
-                    "have accounts"
-                )
-            if known.json().get("message") != stranger.json().get("message"):
-                gaps.append(
-                    f"the messages differ — registered {known.json().get('message')!r} vs "
-                    f"unknown {stranger.json().get('message')!r} — a user-enumeration oracle"
-                )
-            elif known.json().get("message") != _GENERIC:
-                gaps.append(f"neither answer is the generic message: {known.text[:160]}")
-            else:
-                logger.info("CHECK known and unknown email indistinguishable → OK")
+            known_msg, stranger_msg = known.json().get("message"), stranger.json().get("message")
+            s.check("HTTP status (unknown email)", known.status_code, stranger.status_code)
+            s.check("message (unknown email)", known_msg, stranger_msg)
+            if known_msg == stranger_msg:
+                s.check("message (both)", _GENERIC, known_msg)
 
-    async with async_step("[4/4] The per-email rate limit fires", soft=gaps):
-        # Same throwaway address as step 3, which already spent 1 of its 5.
+    async with async_step("[4/4] The per-email rate limit fires", soft=gaps) as s:
+        # Same address as step 3, which already spent 1 of its 5. Without the limit
+        # anyone can flood a known address and rotate its password repeatedly.
         limited_at = None
         for attempt in range(1, _PROBE_CAP + 1):
             resp = await anon.forgot_password(known_email, expected_status=None)
             if resp.status_code == 429:
                 limited_at = attempt
                 break
-        if limited_at is None:
-            gaps.append(
-                f"{_PROBE_CAP} further reset requests for the same address were all accepted — "
-                f"the documented limit is {_MAX_PER_EMAIL} per email per 15 minutes. Without it "
-                "anyone can flood a known address with reset mail and rotate its password "
-                "repeatedly. Confirm with BE"
-            )
-        else:
-            logger.info("CHECK per-email rate limit → 429 after {} more → OK", limited_at)
+        s.check(
+            "429 after N further requests",
+            f"N <= {_PROBE_CAP} (limit {_MAX_PER_EMAIL}/email/15min)",
+            limited_at or f"all {_PROBE_CAP} accepted",
+            ok=limited_at is not None,
+        )
 
     assert not gaps, "Gaps on forgot-password:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: no enumeration oracle, malformed input refused, rate limit enforced")

@@ -24,7 +24,7 @@ _GHOST_ID = "000000000000000000000000"
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_001(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_001(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_001: partner gets its own account profile - details returned.
 
     GET /partner/portal/profile (partner JWT) returns the partner's own account
@@ -32,123 +32,110 @@ async def test_partner_api_partner_portal_001(sa_partners_client, settings, crea
     invalid-input negative; 401 auth belongs to Auth & Access Control. GET → no
     idempotency TC.
     """
-    async with async_step("Setup: mint a partner-portal session"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: the fixed Referral partner's portal session"):
+        portal, pid, _uid = referral_portal
         logger.info("SETUP: partner-portal session for partner {}", pid)
 
-    async with async_step("[1/1] GET own profile"):
+    async with async_step("[1/1] GET own profile") as s:
         resp = await portal.get_profile()
         d = resp.json().get("data") or {}
-        assert isinstance(d, dict) and d, "profile `data` must be a non-empty object"
-        assert (d.get("_id") or d.get("id")) == pid, (
-            "profile must be the logged-in partner's account"
-        )
-        assert d.get("code"), "profile must include the partner code"
-        assert d.get("email"), "profile must include the email"
-        assert d.get("tier") and d.get("status"), "profile must include tier + status"
-        leaked = [k for k in d if any(s in str(k).lower() for s in _SENSITIVE)]
-        assert not leaked, f"profile must not leak sensitive keys: {leaked}"
-        logger.info("CHECK profile → OK (code={}, tier={}, no leak)", d.get("code"), d.get("tier"))
+        s.check("data", "<non-empty object>", type(d).__name__, ok=isinstance(d, dict) and bool(d))
+        s.check("_id (logged-in partner)", pid, d.get("_id") or d.get("id"))
+        for f in ("code", "email", "tier", "status"):
+            s.check(f, "<present>", d.get(f), ok=bool(d.get(f)))
+        leaked = [k for k in d if any(w in str(k).lower() for w in _SENSITIVE)]
+        s.check("sensitive keys", "<none>", leaked or "<none>", ok=not leaked)
 
     logger.info("RESULT: partner own-profile verified")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_004(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_004(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_004: partner gets its own commission summary - earned/pending/paid totals.
 
     GET /partner/portal/commissions/summary returns the cents totals
     (totalEarnedCents / totalPendingCents / totalPaidCents / clawbackExposureCents)
     as non-negative ints. No params → no invalid-input negative; GET → no idempotency.
     """
-    async with async_step("Setup: mint a partner-portal session"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: the fixed Referral partner's portal session"):
+        portal, pid, _uid = referral_portal
 
-    async with async_step("[1/1] GET own commission summary"):
+    async with async_step("[1/1] GET own commission summary") as s:
         resp = await portal.get_commissions_summary()
         d = resp.json().get("data") or {}
-        assert isinstance(d, dict) and d, "summary `data` must be a non-empty object"
+        s.check("data", "<non-empty object>", type(d).__name__, ok=isinstance(d, dict) and bool(d))
         for f in ("totalEarnedCents", "totalPendingCents", "totalPaidCents"):
             v = d.get(f)
-            assert isinstance(v, int) and not isinstance(v, bool), f"{f} must be an int, got {v!r}"
-            assert v >= 0, f"{f} must be non-negative, got {v}"
-        logger.info(
-            "CHECK summary → OK (earned={}, pending={}, paid={})",
-            d.get("totalEarnedCents"),
-            d.get("totalPendingCents"),
-            d.get("totalPaidCents"),
-        )
+            s.check(
+                f,
+                "<int cents >= 0>",
+                v,
+                ok=isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+            )
 
     logger.info("RESULT: partner commission summary verified")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_005(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_005(
+    referral_portal, sa_partners_client, created_resources
+):
     """PARTNER_API_PARTNER_PORTAL_005: partner gets its own assigned territories - territory list returned.
 
     SA assigns a territory to the partner; GET /partner/portal/territories returns it
     scoped to the partner. No params → no invalid-input negative; GET → no idempotency.
     """
-    async with async_step("Setup: mint a session + SA assigns a territory to the partner"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: SA assigns a territory to the Referral partner"):
+        portal, pid, _uid = referral_portal
         terr = await sa_partners_client.assign_territory(make_territory(pid, countries=["DE"]))
         tid = terr.data.get("_id") or terr.data.get("id")
         if tid:
             created_resources.add(lambda: sa_partners_client.delete_territory(tid))
         logger.info("SETUP: partner {} + territory {}", pid, tid)
 
-    async with async_step("[1/1] GET own territories"):
+    async with async_step("[1/1] GET own territories") as s:
         resp = await portal.get_territories()
         terrs = resp.json().get("data") or []
-        assert isinstance(terrs, list) and terrs, "territories `data` must be a non-empty list"
-        mine = next((t for t in terrs if (t.get("_id") or t.get("id")) == tid), None)
-        assert mine, "the assigned territory must appear in the partner's own list"
-        assert all(str(t.get("partnerId")) == str(pid) for t in terrs), "list scoped to own partner"
-        logger.info("CHECK territories → OK ({} row(s), scoped, assigned one present)", len(terrs))
+        s.check("rows", ">= 1", len(terrs), ok=isinstance(terrs, list) and bool(terrs))
+        found = any((t.get("_id") or t.get("id")) == tid for t in terrs)
+        s.check("assigned territory in list", tid, tid if found else "<absent>", ok=found)
+        foreign = [t.get("partnerId") for t in terrs if str(t.get("partnerId")) != str(pid)]
+        s.check("partnerId of every row", pid, foreign or pid, ok=not foreign)
 
     logger.info("RESULT: partner own-territories verified")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_006(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_006(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_006: partner gets its own tier commission rates - tier rates returned.
 
     GET /partner/portal/rates returns the tier-specific commission rates as a list.
     No params → no invalid-input negative; GET → no idempotency.
     """
-    async with async_step("Setup: mint a partner-portal session"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: the fixed Referral partner's portal session"):
+        portal, pid, _uid = referral_portal
 
-    async with async_step("[1/1] GET own commission rates"):
+    async with async_step("[1/1] GET own commission rates") as s:
         resp = await portal.get_rates()
         rates = resp.json().get("data")
-        assert isinstance(rates, list), "rates `data` must be a list"
+        s.check("data", "<list>", type(rates).__name__, ok=isinstance(rates, list))
         if rates:
-            for rate in rates:
-                assert isinstance(rate, dict) and rate, "each rate must be a non-empty object"
-            logger.info("CHECK rates → OK ({} tier rate(s) returned)", len(rates))
+            bad = [r for r in rates if not (isinstance(r, dict) and r)]
+            s.check(f"{len(rates)} rate(s)", "<non-empty objects>", bad or "<all ok>", ok=not bad)
         else:
-            logger.warning(
-                "CHECK rates — empty for this tier (registered); endpoint returns a well-formed list"
-            )
+            logger.warning("rates empty for this tier (registered); the list is well-formed")
 
     logger.info("RESULT: partner tier commission rates verified ({} rate(s))", len(rates or []))
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_003(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_003(
+    referral_portal, sa_partners_client, created_resources
+):
     """PARTNER_API_PARTNER_PORTAL_003: partner gets its own certifications - active certs listed.
 
     SA grants a cert to the partner user; GET /partner/portal/certifications lists the
@@ -156,43 +143,41 @@ async def test_partner_api_partner_portal_003(sa_partners_client, settings, crea
     → no idempotency. Negative (invalid filter) is covered by _013.
     """
     cert_type = "sales_certified"
-    async with async_step("Setup: mint a session + SA grants a cert to the partner user"):
-        portal, pid, uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: SA grants a cert to the Referral partner's user"):
+        portal, pid, uid = referral_portal
         await sa_partners_client.grant_certification(uid, certification_type=cert_type, score=90)
+        created_resources.add(  # the shared account keeps no QA certification
+            lambda: sa_partners_client.revoke_certification(
+                uid, cert_type, reason="QA-AUTO cleanup", expected_status=(200, 404)
+            )
+        )
         logger.info("SETUP: partner {} user {} granted '{}'", pid, uid, cert_type)
 
-    async with async_step("[1/2] GET own certifications"):
+    async with async_step("[1/2] GET own certifications") as s:
         resp = await portal.get_certifications()
         certs = resp.json().get("data") or []
-        assert isinstance(certs, list) and certs, "certifications `data` must be a non-empty list"
-        logger.info("CHECK list → OK ({} cert(s))", len(certs))
+        s.check("rows", ">= 1", len(certs), ok=isinstance(certs, list) and bool(certs))
 
-    async with async_step("[2/2] The granted cert appears with the right schema"):
+    async with async_step("[2/2] The granted cert appears with the right schema") as s:
         mine = next((c for c in certs if c.get("certificationType") == cert_type), None)
-        assert mine, "the granted cert must appear in the partner's own list"
-        assert mine.get("status"), "cert must carry a status"
-        assert mine.get("earnedAt") and mine.get("expiresAt"), (
-            "cert must carry earnedAt + expiresAt"
-        )
-        logger.info("CHECK cert → OK (type='{}', status='{}')", cert_type, mine.get("status"))
+        s.check(f"'{cert_type}' in list", "<present>", "<present>" if mine else None, ok=bool(mine))
+        assert mine, "the granted cert must appear in the partner's own list"  # read below
+        for f in ("status", "earnedAt", "expiresAt"):
+            s.check(f, "<present>", mine.get(f), ok=bool(mine.get(f)))
 
     logger.info("RESULT: partner own-certifications verified")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_013(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_013(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_013: own certifications with invalid filter - rejected (4xx, never 5xx).
 
     Negative counterpart of _003. Out-of-enum status / certificationType and oversized
     limit must be rejected with 4xx (never 5xx). All cases run (failures collected).
     """
-    async with async_step("Setup: mint a partner-portal session"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: the fixed Referral partner's portal session"):
+        portal, pid, _uid = referral_portal
 
     cases = [
         ("bad status enum", {"status": "bogus"}, "status must be one of"),
@@ -207,14 +192,11 @@ async def test_partner_api_partner_portal_013(sa_partners_client, settings, crea
     for idx, (label, params, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject invalid cert filter: {label}", soft=gaps
-        ):
+        ) as s:
             r = await portal.get_certifications(params=params, expected_status=None)
             msg = str(r.json().get("message") or "")
-            if 400 <= r.status_code < 500 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", "4xx (rejected)", r.status_code, ok=400 <= r.status_code < 500)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "portal-certifications negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all {} invalid portal-cert filters rejected (never 5xx)", len(cases))
@@ -222,39 +204,34 @@ async def test_partner_api_partner_portal_013(sa_partners_client, settings, crea
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_002(
-    sa_partners_client, sa_deals_client, settings, created_resources
-):
+async def test_partner_api_partner_portal_002(referral_portal, sa_deals_client):
     """PARTNER_API_PARTNER_PORTAL_002: partner retrieves its own deal by id - full record.
 
     The partner registers its own deal (POST /partner/portal/deals), then GET
     /partner/portal/deals/{id} returns the full record scoped to the partner.
     """
-    async with async_step("Setup: mint a session + the partner registers a deal"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: the Referral partner registers a deal"):
+        portal, pid, _uid = referral_portal
         plan_id = await sa_deals_client.pick_billing_plan_id()
         created = await portal.register_deal(make_deal(None, plan_id, **make_prospect()))
         deal_id = (created.json().get("data") or {}).get("_id")
         assert deal_id, "precondition: the partner must be able to register a deal"
         logger.info("SETUP: partner {} + deal {}", pid, deal_id)
 
-    async with async_step("[1/1] GET the own deal by id"):
+    async with async_step("[1/1] GET the own deal by id") as s:
         resp = await portal.get_deal(deal_id)
         d = resp.json().get("data") or {}
-        assert (d.get("_id") or d.get("id")) == deal_id, "GET by id must return the same deal"
-        assert str(d.get("partnerId")) == str(pid), "the deal must belong to the logged-in partner"
+        s.check("_id", deal_id, d.get("_id") or d.get("id"))
+        s.check("partnerId (logged-in partner)", str(pid), str(d.get("partnerId")))
         for f in ("dealType", "prospectName", "status"):
-            assert d.get(f), f"deal record must include {f}"
-        logger.info("CHECK deal-detail → OK (own deal, status='{}')", d.get("status"))
+            s.check(f, "<present>", d.get(f), ok=bool(d.get(f)))
 
     logger.info("RESULT: partner own deal-detail verified")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_012(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_012(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_012: get own deal with invalid id - rejected with the correct code.
 
     Negative counterpart of _002. A GHOST id (well-formed but non-existent) → 404
@@ -264,10 +241,8 @@ async def test_partner_api_partner_portal_012(sa_partners_client, settings, crea
     known gap), THIS partner-portal endpoint correctly returns 404. This test pins that
     correct behavior so a regression toward 400 would be caught.
     """
-    async with async_step("Setup: mint a partner-portal session"):
-        portal, pid, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: portal.close())
-        created_resources.add(lambda: sa_partners_client.delete_partner(pid))
+    async with async_step("Setup: the fixed Referral partner's portal session"):
+        portal, pid, _uid = referral_portal
 
     # (label, id, expected_status, message hint)
     cases = [
@@ -278,19 +253,10 @@ async def test_partner_api_partner_portal_012(sa_partners_client, settings, crea
     for idx, (label, did, want_status, hint) in enumerate(cases, start=1):
         async with async_step(
             f"[{idx}/{len(cases)}] Reject get own deal: {label} → {want_status}", soft=gaps
-        ):
+        ) as s:
             r = await portal.get_deal(did, expected_status=None)
             msg = str(r.json().get("message") or "")
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
     assert not gaps, "portal deal-detail negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: invalid own-deal-by-id rejected (ghost 404 / malformed 400)")

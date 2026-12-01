@@ -94,84 +94,78 @@ async def test_partner_api_tenant_provisioning_attribution_012(sa_partners_clien
     one row — automation cannot create one, so an empty ledger fails the precondition loudly
     rather than passing on an empty set.
     """
-    async with async_step("[1/6] GET the ledger → a valid, non-empty page"):
+    async with async_step("[1/6] GET the ledger → a valid, non-empty page") as s:
         body = _envelope(await sa_partners_client.list_attributions(params={"limit": 50}))
         rows = body["data"]
-        assert rows, (
-            "the attribution ledger is empty — this TC reads rows it cannot create, so there is "
-            "nothing to assert. Not a defect in the endpoint: re-run once any partner has a "
-            "provisioned client (see G1/G2 in ENDPOINT_BUILD_LIST.md)"
-        )
-        assert body.get("message"), "the envelope should carry a `message`"
-        logger.info("CHECK ledger reachable → OK (total={}, page={})", body["total"], len(rows))
+        s.check("total", "> 0 (TC reads rows it cannot create)", body["total"], ok=bool(rows))
+        s.check("message", "<present>", body.get("message"), ok=bool(body.get("message")))
+        # An empty ledger is not an endpoint defect: re-run once any partner has a provisioned
+        # client (see G1/G2 in ENDPOINT_BUILD_LIST.md). Later steps index rows[0].
+        assert rows, "precondition: the attribution ledger holds at least one row"
 
-    async with async_step("[2/6] Every row is well-formed, typed, and leaks nothing"):
+    async with async_step("[2/6] Every row is well-formed, typed, and leaks nothing") as s:
+        bad: list[str] = []
         for row in rows:
-            missing = [f for f in _REQUIRED_FIELDS if f not in row]
-            assert not missing, f"attribution row is missing {missing}: {sorted(row)}"
-            assert row["status"] in _STATUSES, f"status outside the enum: {row['status']!r}"
-            assert row["clientLifecycleState"] in _LIFECYCLE, (
-                f"clientLifecycleState outside the enum: {row['clientLifecycleState']!r}"
-            )
-            assert isinstance(row["arrCents"], int), (
-                f"arrCents must be an int, got {row['arrCents']!r}"
-            )
-            leaked = sorted(k for k in row if any(s.lower() in k.lower() for s in _SENSITIVE))
-            assert not leaked, f"credential material exposed on an attribution row: {leaked}"
-        logger.info("CHECK {} row(s) typed and clean → OK", len(rows))
-
-    async with async_step("[3/6] The SA view spans MORE THAN ONE partner"):
-        owners = {str(r["partnerId"]) for r in rows}
-        assert len(owners) > 1, (
-            f"every row on this page belongs to the same partner ({owners}). The SA ledger must "
-            "not be partner-scoped — that scoping belongs to the portal twin. Either the scope "
-            "leaked in from the portal route or staging happens to hold one partner's rows only; "
-            "check `total` before reading this as a defect"
+            problems = []
+            if missing := [f for f in _REQUIRED_FIELDS if f not in row]:
+                problems.append(f"missing {missing}")
+            if row.get("status") not in _STATUSES:
+                problems.append(f"status={row.get('status')!r}")
+            if row.get("clientLifecycleState") not in _LIFECYCLE:
+                problems.append(f"clientLifecycleState={row.get('clientLifecycleState')!r}")
+            if not isinstance(row.get("arrCents"), int):
+                problems.append(f"arrCents={row.get('arrCents')!r}")
+            if leaked := sorted(k for k in row if any(w.lower() in k.lower() for w in _SENSITIVE)):
+                problems.append(f"sensitive keys {leaked}")
+            if problems:
+                bad.append(f"{row.get('_id')}: {', '.join(problems)}")
+        s.check(
+            f"{len(rows)} row(s)",
+            "<required fields, enums valid, arrCents int, no sensitive key>",
+            bad or "<all ok>",
+            ok=not bad,
         )
-        logger.info("CHECK SA view spans {} distinct partners → OK", len(owners))
 
-    async with async_step("[4/6] The `partnerId` filter narrows to exactly that partner"):
+    async with async_step("[3/6] The SA view spans MORE THAN ONE partner") as s:
+        # One owner means either portal scoping leaked into the SA route, or staging happens to
+        # hold one partner's rows only — check `total` before reading it as a defect.
+        owners = {str(r["partnerId"]) for r in rows}
+        s.check("distinct partners on page", "> 1", len(owners), ok=len(owners) > 1)
+
+    async with async_step("[4/6] The `partnerId` filter narrows to exactly that partner") as s:
         target = str(rows[0]["partnerId"])
         filtered = _envelope(
             await sa_partners_client.list_attributions(params={"partnerId": target, "limit": 50})
         )
-        assert filtered["data"], f"partnerId={target} returned nothing although a row carries it"
-        foreign = [r for r in filtered["data"] if str(r.get("partnerId")) != target]
-        assert not foreign, (
-            f"the partnerId filter was accepted and ignored: {len(foreign)} of "
-            f"{len(filtered['data'])} rows belong to another partner"
+        s.check(
+            f"rows (partnerId={target})", ">= 1", len(filtered["data"]), ok=bool(filtered["data"])
         )
-        assert filtered["total"] < body["total"] or len(owners) == 1, (
-            f"filtering to one of {len(owners)} partners did not reduce the total "
-            f"({filtered['total']} vs {body['total']}) — the filter is not narrowing"
-        )
-        logger.info(
-            "CHECK partnerId filter narrows → OK ({} of {} rows)",
+        foreign = [
+            r.get("partnerId") for r in filtered["data"] if str(r.get("partnerId")) != target
+        ]
+        s.check("partnerId of every row", target, foreign or target, ok=not foreign)
+        s.check(
+            "total (filtered)",
+            f"< unfiltered total ({body['total']})",
             filtered["total"],
-            body["total"],
+            ok=filtered["total"] < body["total"] or len(owners) == 1,
         )
 
-    async with async_step("[5/6] The `status` filter returns only matching rows"):
+    async with async_step("[5/6] The `status` filter returns only matching rows") as s:
         status = rows[0]["status"]
         by_status = _envelope(
             await sa_partners_client.list_attributions(params={"status": status, "limit": 50})
         )
-        wrong = [r.get("status") for r in by_status["data"] if r.get("status") != status]
-        assert not wrong, f"status={status!r} also returned rows with {sorted(set(wrong))}"
-        logger.info("CHECK status filter → OK (status={})", status)
+        wrong = sorted({r.get("status") for r in by_status["data"] if r.get("status") != status})
+        s.check(f"status of {len(by_status['data'])} row(s)", status, wrong or status, ok=not wrong)
 
-    async with async_step("[6/6] The detail route returns the row that was asked for"):
+    async with async_step("[6/6] The detail route returns the row that was asked for") as s:
         wanted = rows[0]
         detail = (await sa_partners_client.get_attribution(str(wanted["_id"]))).json()
         got = detail.get("data") or {}
-        assert str(got.get("_id")) == str(wanted["_id"]), (
-            f"asked for attribution {wanted['_id']} and received {got.get('_id')} — the path "
-            "parameter is being ignored (the failure mode of BUG-API-022 on a sibling route)"
-        )
-        assert str(got.get("partnerId")) == str(wanted["partnerId"]), (
-            "the detail row names a different partner than the list row for the same id"
-        )
-        logger.info("CHECK detail route returns the requested row → OK ({})", wanted["_id"])
+        # A different _id means the path parameter is ignored (BUG-API-022 on a sibling route).
+        s.check("_id", str(wanted["_id"]), str(got.get("_id")))
+        s.check("partnerId", str(wanted["partnerId"]), str(got.get("partnerId")))
 
     logger.info("RESULT: SA attribution ledger verified — SA-wide, filters narrow, detail exact")
 
@@ -192,71 +186,65 @@ async def test_partner_api_tenant_provisioning_attribution_013(sa_partners_clien
 
     async with async_step(
         "[1/4] Values outside an enum → 400 naming the allowed values", soft=gaps
-    ):
+    ) as s:
         for param, allowed in (("status", _STATUSES), ("clientLifecycleState", _LIFECYCLE)):
             resp = await sa_partners_client.list_attributions(
                 params={param: "bogus"}, expected_status=None
             )
-            if resp.status_code != 400:
-                gaps.append(f"{param}='bogus' answered {resp.status_code}, expected 400")
-            elif missing := [v for v in allowed if v not in resp.text]:
-                gaps.append(f"the 400 for a bad {param} does not list {missing}")
-            else:
-                logger.info("CHECK {}='bogus' → 400 listing every allowed value → OK", param)
+            missing = [v for v in allowed if v not in resp.text]
+            s.check(
+                f"{param}=bogus",
+                "400 listing every allowed value",
+                resp.status_code if not missing else f"{resp.status_code}, not listing {missing}",
+                ok=resp.status_code == 400 and not missing,
+            )
 
-    async with async_step("[2/4] A malformed id → 400, on the filter and on the path", soft=gaps):
+    async with async_step(
+        "[2/4] A malformed id → 400, on the filter and on the path", soft=gaps
+    ) as s:
         resp = await sa_partners_client.list_attributions(
             params={"partnerId": "not-an-id"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(f"partnerId='not-an-id' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed partnerId filter → 400 → OK")
+        s.check("HTTP status (partnerId=not-an-id)", 400, resp.status_code)
 
         detail = await sa_partners_client.get_attribution("not-an-id", expected_status=None)
-        if detail.status_code != 400:
-            gaps.append(f"a malformed attribution id answered {detail.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed attribution id → 400 → OK")
+        s.check("HTTP status (GET /not-an-id)", 400, detail.status_code)
 
-    async with async_step("[3/4] A well-formed id that matches nothing", soft=gaps):
+    async with async_step("[3/4] A well-formed id that matches nothing", soft=gaps) as s:
         resp = await sa_partners_client.list_attributions(
             params={"partnerId": _GHOST}, expected_status=None
         )
-        if resp.status_code != 200:
-            gaps.append(
-                f"a ghost partnerId answered {resp.status_code}; a valid-format id with no "
-                "matches is an empty result, not an error"
-            )
-        elif (n := _envelope(resp)["total"]) != 0:
-            gaps.append(f"a ghost partnerId returned {n} row(s) — the filter was ignored")
-        else:
-            logger.info("CHECK ghost partnerId → 200 empty → OK")
+        s.check("HTTP status (ghost partnerId)", 200, resp.status_code)
+        if resp.status_code == 200:
+            s.check("total (ghost partnerId)", 0, _envelope(resp)["total"])
 
         detail = await sa_partners_client.get_attribution(_GHOST, expected_status=None)
-        if detail.status_code == 200:
-            gaps.append(f"a ghost attribution id answered 200: {detail.text[:160]}")
-        elif detail.status_code >= 500:
-            gaps.append(f"a ghost attribution id crashed the service ({detail.status_code})")
-        else:
-            logger.info("CHECK ghost attribution id → {} → OK", detail.status_code)
+        s.check(
+            "HTTP status (GET ghost id)",
+            "4xx (not 200, not 5xx)",
+            detail.status_code,
+            ok=detail.status_code != 200 and detail.status_code < 500,
+        )
 
-    async with async_step("[4/4] Nonsensical pagination must not dump the whole ledger", soft=gaps):
+    async with async_step(
+        "[4/4] Nonsensical pagination must not dump the whole ledger", soft=gaps
+    ) as s:
+        # limit=-1 IS refused here, so the guard exists and misses these values. Same root
+        # cause as BUG-API-025 (/v1/sa/deals), -026 (/portal/modules), -027 (/portal/clients)
+        # — BUG-API-028, one shared fix, confirm with BE.
         for params in ({"limit": -1}, {"limit": 0}, {"page": "abc"}):
             r = await sa_partners_client.list_attributions(params=params, expected_status=None)
-            if r.status_code == 200:
-                n = len((r.json() or {}).get("data") or [])
-                gaps.append(
-                    f"{params} answered 200 with {n} row(s) instead of 400. limit=-1 IS refused "
-                    "on this very endpoint, so the guard exists and simply misses these values. "
-                    "Fourth endpoint with the same root cause after BUG-API-025 (/v1/sa/deals), "
-                    "BUG-API-026 (/portal/modules) and BUG-API-027 (/portal/clients) — "
-                    "BUG-API-028, one shared fix, confirm with BE"
-                )
-            elif r.status_code >= 500:
-                gaps.append(f"{params} crashed the service ({r.status_code})")
-            else:
-                logger.info("CHECK {} → {} → OK", params, r.status_code)
+            actual = (
+                f"200 with {len((r.json() or {}).get('data') or [])} row(s)"
+                if r.status_code == 200
+                else r.status_code
+            )
+            s.check(
+                f"{params}",
+                "4xx (refused, not 200, not 5xx)",
+                actual,
+                ok=400 <= r.status_code < 500,
+            )
 
     assert not gaps, "Gaps on GET /v1/sa/partner-attributions:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every invalid filter and id refused, empty distinguished from an error")
@@ -349,13 +337,17 @@ async def test_partner_api_tenant_provisioning_attribution_002(
 
     async with async_step(
         "[1/4] Mark the approved deal as won (win intake incl. required adminPhoneNumber) -> status 'won'"
-    ):
+    ) as s:
+        industry_id = await sa_deals_client.pick_industry_id()
         win_intake = {
             # Per-run and never a real company: PRD §4/§5.2 treat a domain that is already a
             # BlazeUp tenant (or another party's deal) as a conflict, so a fixed website — worse,
             # blazeup.ai itself — risks every run colliding. `.example.com` is reserved (RFC 2606).
             "companyWebsite": f"https://{tenant_domain}.example.com",
-            "industry": "Technology",
+            # An id from the SA industry catalog, not a label: the DTO says "Industry id
+            # from sa catalog". "Technology" is not in the catalog and the BE answers a
+            # misleading 422 [PARTNER_NOT_ACTIVE] for it (2026-10-19).
+            "industry": industry_id,
             "adminFirstName": settings.provision_admin_first_name or "QA",
             "adminLastName": settings.provision_admin_last_name or "Automation",
             "adminEmail": admin_email,
@@ -385,13 +377,8 @@ async def test_partner_api_tenant_provisioning_attribution_002(
             admin_email,
         )
         won = await sa_deals_client.win_deal(deal_id, win_intake=win_intake)
-        assert won.data.get("status") == "won", (
-            f"deal must become 'won', got {won.data.get('status')!r}"
-        )
-        logger.info(
-            "CHECK won -> OK (provisioning kicked off; state={})",
-            won.data.get("provisioningState"),
-        )
+        s.check("status", "won", won.data.get("status"))
+        s.check("provisioningState", "<recorded>", won.data.get("provisioningState"), ok=True)
 
     async with async_step(
         f"[2/4] Poll <={_PROVISION_POLL_TIMEOUT_S}s until provisioning completes "
@@ -415,28 +402,20 @@ async def test_partner_api_tenant_provisioning_attribution_002(
 
     async with async_step(
         "[3/4] The WON deal has wonTenantId + goLiveAt stamped (attribution + commission-window anchor)"
-    ):
-        assert d.get("wonTenantId"), (
-            f"wonTenantId not stamped after {_PROVISION_POLL_TIMEOUT_S}s — tenant never "
-            "provisioned (BUG-API-033)"
-        )
-        assert d.get("goLiveAt"), (
-            f"goLiveAt not stamped after {_PROVISION_POLL_TIMEOUT_S}s — commission eligibility "
-            "window cannot start (BUG-API-033)"
-        )
-        logger.info(
-            "CHECK stamped -> wonTenantId={} goLiveAt={}",
-            d.get("wonTenantId"),
-            d.get("goLiveAt"),
-        )
+    ) as s:
+        # Unstamped = tenant never provisioned / commission window cannot start (BUG-API-033).
+        for f in ("wonTenantId", "goLiveAt"):
+            s.check(
+                f"{f} (after {_PROVISION_POLL_TIMEOUT_S}s)",
+                "<stamped>",
+                d.get(f),
+                ok=bool(d.get(f)),
+            )
 
     async with async_step(
         "[4/4] provisioningState reached 'resolved' (deal no longer awaiting/overdue)"
-    ):
-        assert d.get("provisioningState") == "resolved", (
-            f"provisioningState={d.get('provisioningState')!r}, expected 'resolved' — "
-            "provisioning did not complete (BUG-API-033)"
-        )
+    ) as s:
+        s.check("provisioningState", "resolved", d.get("provisioningState"))
         logger.info(
             "RESULT: provision leg complete — tenant provisioned, commission window can begin"
         )

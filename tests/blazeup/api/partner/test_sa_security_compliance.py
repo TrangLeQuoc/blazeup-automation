@@ -41,15 +41,16 @@ async def test_partner_api_security_compliance_001(sa_partners_client, seeded_pa
         reason = f"QA-AUTO SECURITY_COMPLIANCE_001 tier-change reason for {code}"
         logger.info("SETUP: partner {} created; will change tier with reason='{}'", code, reason)
 
-    async with async_step("[1/3] Perform a reason-carrying SA action (change tier with a reason)"):
+    async with async_step(
+        "[1/3] Perform a reason-carrying SA action (change tier with a reason)"
+    ) as s:
         resp = await sa_partners_client.change_tier(pid, tier="select", reason=reason)
-        assert resp.status_code == 200, f"tier change must succeed, got {resp.status_code}"
-        assert resp.data.get("tier") == "select", "tier must change to 'select'"
-        logger.info("CHECK action → OK (tier changed to 'select')")
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("tier", "select", resp.data.get("tier"))
 
     async with async_step(
         "[2/3] The action wrote an audit entry (find it, retry for eventual consistency)"
-    ):
+    ) as s:
         entry = None
         for attempt in range(1, 4):
             logs = await sa_partners_client.list_audit_logs(limit=50)
@@ -65,38 +66,34 @@ async def test_partner_api_security_compliance_001(sa_partners_client, seeded_pa
                 break
             logger.info("audit entry not visible yet (attempt {}/3), retrying…", attempt)
             await asyncio.sleep(1)
-        assert entry, "the SA action must write an audit-log entry referencing the partner"
-        logger.info("CHECK audited → OK (action='{}')", entry.get("action"))
+        s.check(
+            "audit entry (tier action on partner)",
+            "<found within 3 attempts>",
+            entry.get("action") if entry else None,
+            ok=bool(entry),
+        )
+        assert entry, "the SA action must write an audit-log entry"  # step 3 reads it
 
     async with async_step(
         "[3/3] Entry carries actor + action + reasoning + correlationId (+ resource, no leak)"
-    ):
+    ) as s:
         actor = entry.get("actor")
-        assert isinstance(actor, dict) and actor.get("type"), (
-            "entry must record the actor (with a type)"
+        s.check(
+            "actor.type",
+            "<present>",
+            actor.get("type") if isinstance(actor, dict) else actor,
+            ok=isinstance(actor, dict) and bool(actor.get("type")),
         )
-        assert isinstance(entry.get("action"), str) and entry.get("action"), (
-            "entry must record the action"
-        )
+        action = entry.get("action")
+        s.check("action", "<non-empty string>", action, ok=isinstance(action, str) and bool(action))
         cid = entry.get("correlationId")
-        assert isinstance(cid, str) and cid, "entry must carry a correlationId"
-        assert _UUID_RE.match(cid), f"correlationId must be a UUID, got {cid!r}"
-        after = entry.get("after") or {}
-        assert after.get("reason") == reason, (
-            f"entry must record the action reasoning, got after.reason={after.get('reason')!r}"
+        s.check(
+            "correlationId", "<UUID>", cid, ok=isinstance(cid, str) and bool(_UUID_RE.match(cid))
         )
-        resource = entry.get("resource") or {}
-        assert str(resource.get("id")) == str(pid), (
-            "entry resource must reference the acted-on partner"
-        )
-        leaked = [k for k in entry if any(s in str(k).lower() for s in _SENSITIVE)]
-        assert not leaked, f"audit entry must not expose sensitive keys: {leaked}"
-        logger.info(
-            "CHECK governance → OK (actor.type='{}', action='{}', correlationId set, "
-            "reasoning captured, resource→partner, no leak)",
-            actor.get("type"),
-            entry.get("action"),
-        )
+        s.check("after.reason", reason, (entry.get("after") or {}).get("reason"))
+        s.check("resource.id", str(pid), str((entry.get("resource") or {}).get("id")))
+        leaked = [k for k in entry if any(w in str(k).lower() for w in _SENSITIVE)]
+        s.check("sensitive keys", "<none>", leaked or "<none>", ok=not leaked)
 
     logger.info("RESULT: SA action audited with actor/action/reasoning/correlationId")
 
@@ -137,27 +134,23 @@ async def test_partner_api_security_compliance_002(sa_deals_client, seeded_partn
             sorted(_UNNECESSARY_PII),
         )
 
-    async with async_step("[1/3] Register the deal (with the unnecessary PII fields)"):
+    async with async_step("[1/3] Register the deal (with the unnecessary PII fields)") as s:
         resp = await sa_deals_client.register_deal(payload)
         deal_id = resp.deal_id
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert deal_id, "the deal must still be created (BE accepts + strips, not rejects)"
-        logger.info("CHECK registered → OK (HTTP 201, id={})", deal_id)
+        s.check("body statusCode", 200, resp.status_code)
+        # BE accepts + strips (not rejects), so the deal must still be created.
+        s.check("_id", "<assigned by server>", deal_id, ok=bool(deal_id))
 
-    async with async_step("[2/3] The create response persists NONE of the unnecessary PII fields"):
+    async with async_step(
+        "[2/3] The create response persists NONE of the unnecessary PII fields"
+    ) as s:
         leaked = [k for k in _UNNECESSARY_PII if k in resp.data]
-        assert not leaked, (
-            f"data-minimization: unnecessary PII must not be persisted, but the deal kept {leaked}"
-        )
-        logger.info("CHECK response → OK (none of {} persisted)", sorted(_UNNECESSARY_PII))
+        s.check("PII fields in create response", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[3/3] A follow-up GET confirms the PII is not stored"):
+    async with async_step("[3/3] A follow-up GET confirms the PII is not stored") as s:
         fetched = await sa_deals_client.get_deal(deal_id)
         leaked = [k for k in _UNNECESSARY_PII if k in fetched.data]
-        assert not leaked, (
-            f"data-minimization: fetched deal must not carry unnecessary PII, found {leaked}"
-        )
-        logger.info("CHECK persisted → OK (GET confirms no unnecessary PII stored)")
+        s.check("PII fields on GET", "<none>", leaked or "<none>", ok=not leaked)
 
     logger.info(
         "RESULT: data minimization verified — {} unnecessary PII field(s) accepted but not persisted",

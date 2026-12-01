@@ -7,8 +7,13 @@ Not to be confused with the SA-side "Partner Directory" (PRD §5.1), where an SA
 browses partner ORGANISATIONS — that is `PARTNER_UI_SA_PARTNER_MODULE_*`. The backend path
 segment says `directory`; the feature is this org's own team list.
 
-Every TC mints its own partner + portal session and deletes the partner on teardown, so no
-test depends on another's data.
+The acting ADMIN is the fixed Referral partner login (``referral_portal``) and the members it
+acts on are that partner's FIXED test members (config ``test_members``), reset through the SA
+API first. Nothing is minted: staging caps invites at 50 per caller per 24 h, and a fresh
+invitee can sign in only after activating from the e-mailed link. Only the invite TCs
+(_001, _008) invite, and they cancel the invitation on teardown. Where a SECOND org is needed
+(_003, _010) it is the fixed Channel login (``channel_portal``) — its API login ends any open
+browser session of that account, so do not run these next to the portal UI tests.
 """
 
 import pytest
@@ -16,7 +21,7 @@ from loguru import logger
 
 from utils.data_factory import make_deal, make_partner, make_prospect
 from utils.log_helper import async_step
-from utils.partner_portal import mint_partner_session, portal_client
+from utils.partner_portal import fixed_member_session, portal_client
 
 # Never present on a team-member record — the invite response carries tempPassword by
 # design (the admin has to pass it on), but nothing that LISTS or READS members may.
@@ -57,22 +62,18 @@ def _envelope(resp) -> dict:
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_team_001(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_team_001(sa_partners_client, referral_portal, created_resources):
     """PARTNER_API_PARTNER_TEAM_001: partner team directory - invited member appears in list and detail.
 
     A partner admin invites a team member, reads the team list, then reads that member by
     id. Asserts every field sent is echoed back unchanged, the list is scoped to the caller's
     own partner, and no credential material leaks into the list.
 
-    Precondition: an ACTIVE partner with a portal session (SA creates + approves, then the
-    partner user logs in).
+    Precondition: the fixed Referral admin's portal session. The invitation is cancelled on
+    teardown so pending invitees do not pile up on the shared partner.
     """
-    async with async_step("[1/6] Setup: mint an active partner + portal session"):
-        portal, partner_id, session_user_id = await mint_partner_session(
-            sa_partners_client, settings
-        )
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/6] Setup: the fixed Referral admin's portal session"):
+        portal, partner_id, session_user_id = referral_portal
         logger.info(
             "SETUP: partner_id={} session_user_id={}",
             partner_id,
@@ -88,60 +89,72 @@ async def test_partner_api_partner_team_001(sa_partners_client, settings, create
         payload["role"],
     )
 
-    async with async_step("[2/6] Invite a team member → 201 with the member record"):
+    async with async_step("[2/6] Invite a team member → 201 with the member record") as s:
         created = _envelope(await portal.invite_team_member(payload))["data"]
         member_id = created.get("userId")
-        assert member_id, f"invite returned no userId: {sorted(created)}"
-        logger.info("CHECK invite accepted → OK (userId={})", member_id)
-
-    async with async_step("[3/6] Verify every field sent is echoed unchanged"):
-        for field in ("email", "firstName", "lastName", "role"):
-            assert created.get(field) == payload[field], (
-                f"{field} was silently mutated: sent {payload[field]!r}, "
-                f"stored {created.get(field)!r}"
+        s.check("userId", "<assigned>", member_id, ok=bool(member_id))
+        assert member_id, f"invite returned no userId: {sorted(created)}"  # used below
+        created_resources.add(
+            lambda: sa_partners_client.cancel_partner_user_invitation(
+                member_id, expected_status=None
             )
-        assert created.get("partnerId") == partner_id, "member was attached to another partner"
-        assert created.get("role") in _ROLES, f"role outside the spec enum: {created.get('role')!r}"
-        assert isinstance(created.get("status"), str) and created["status"], "status missing"
-        logger.info("CHECK all 4 fields echoed + partnerId/status → OK")
+        )
 
-    async with async_step("[4/6] List the team → the invited member is present and typed"):
+    async with async_step("[3/6] Verify every field sent is echoed unchanged") as s:
+        s.check_echo(payload, created, ("email", "firstName", "lastName", "role"))
+        s.check("partnerId", partner_id, created.get("partnerId"))
+        s.check(
+            "role",
+            f"one of {sorted(_ROLES)}",
+            created.get("role"),
+            ok=created.get("role") in _ROLES,
+        )
+        s.check(
+            "status",
+            "<non-empty string>",
+            created.get("status"),
+            ok=isinstance(created.get("status"), str) and bool(created["status"]),
+        )
+
+    async with async_step("[4/6] List the team → the invited member is present and typed") as s:
         listed = _envelope(await portal.list_team_members(params={"limit": 50}))
         rows = listed["data"]
-        assert isinstance(rows, list), f"`data` must be a list, got {type(rows).__name__}"
-        assert isinstance(listed.get("total"), int), "`total` must be an int"
-        assert listed["total"] >= 2, (
-            f"expected at least the session user + the invited member, got {listed['total']}"
+        s.check("data", "<list>", type(rows).__name__, ok=isinstance(rows, list))
+        s.check(
+            "total",
+            ">= 2 (session user + invited member)",
+            listed.get("total"),
+            ok=isinstance(listed.get("total"), int) and listed["total"] >= 2,
         )
         row = next((r for r in rows if r.get("email") == payload["email"]), None)
-        assert row is not None, f"invited member is absent from the list of {len(rows)}"
-        for field in ("_id", "email", "role", "status", "firstName", "lastName"):
-            assert field in row, f"list row is missing `{field}`: {sorted(row)}"
-        logger.info("CHECK member listed with the required fields → OK (total={})", listed["total"])
+        s.check(
+            "invited member in the list",
+            "<present>",
+            "<present>" if row else f"<absent from {len(rows)} rows>",
+            ok=row is not None,
+        )
+        if row is not None:
+            absent = [
+                f
+                for f in ("_id", "email", "role", "status", "firstName", "lastName")
+                if f not in row
+            ]
+            s.check("list row fields", "<all present>", absent or "<all present>", ok=not absent)
 
-    async with async_step("[5/6] Verify partner scoping and no credential leak in the list"):
+    async with async_step("[5/6] Verify partner scoping and no credential leak in the list") as s:
         foreign = [r for r in rows if r.get("partnerId") != partner_id]
-        assert not foreign, f"list leaked {len(foreign)} row(s) belonging to another partner"
+        s.check("rows of another partner", 0, len(foreign))
         leaked = sorted(
-            {k for r in rows for k in r if any(s.lower() in k.lower() for s in _SENSITIVE)}
+            {k for r in rows for k in r if any(w.lower() in k.lower() for w in _SENSITIVE)}
         )
-        assert not leaked, f"credential material exposed in the team list: {leaked}"
-        logger.info("CHECK every row scoped to this partner, no credential field → OK")
+        s.check("credential fields", "<none>", leaked or "<none>", ok=not leaked)
 
-    # The invite response and the list are both correct; reading ONE member is not.
-    # Asking for the session user returns the invited member instead — the path param is
-    # ignored (BUG-API-022). Asserting the member we asked for is the assertion this
-    # endpoint exists to satisfy, so it stays and fails until BE fixes it.
-    async with async_step("[6/6] Read the session user by id → must return THAT user"):
+    # Read-by-id and the list both key the record as `_id`; only the INVITE response calls
+    # it `userId` (see step 2). Asserting the member we asked for is the assertion this
+    # endpoint exists to satisfy. Ghost / malformed ids are covered by _002 step 7.
+    async with async_step("[6/6] Read the session user by id → must return THAT user") as s:
         fetched = _envelope(await portal.get_team_member(session_user_id))["data"]
-        assert fetched.get("userId") == session_user_id, (
-            f"GET /directory/users/{{userId}} ignored the path parameter: asked for "
-            f"{session_user_id}, got {fetched.get('userId')} ({fetched.get('email')}). "
-            "A ghost id and a malformed id return this same record with HTTP 200. Partner "
-            "scoping still holds — another partner gets its own user, not this one — so it "
-            "is wrong data, not a cross-partner leak. BUG-API-022, confirm with BE."
-        )
-        logger.info("CHECK member read back by id → OK")
+        s.check("_id returned (path param honoured)", session_user_id, fetched.get("_id"))
 
     logger.info(
         "RESULT: invite → list → read-by-id verified for partner {} (member {})",
@@ -152,7 +165,7 @@ async def test_partner_api_partner_team_001(sa_partners_client, settings, create
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_team_002(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_team_002(referral_portal):
     """PARTNER_API_PARTNER_TEAM_002: partner team directory invalid input - rejected with the correct code.
 
     Negative counterpart of _001. Every required field missing, an invalid role enum, a bad
@@ -162,72 +175,55 @@ async def test_partner_api_partner_team_002(sa_partners_client, settings, create
     Duplicate-email is deliberately NOT here — a repeated create is its own TC
     (rule 8); see PARTNER_API_PARTNER_TEAM_00X in the plan.
     """
-    async with async_step("[1/7] Setup: mint an active partner + portal session"):
-        portal, partner_id, session_user_id = await mint_partner_session(
-            sa_partners_client, settings
-        )
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/7] Setup: the fixed Referral admin's portal session"):
+        portal, partner_id, _session_user_id = referral_portal
         logger.info("SETUP: partner_id={}", partner_id)
 
     gaps: list[str] = []
 
     for idx, field in enumerate(("email", "firstName", "lastName"), start=2):
-        async with async_step(f"[{idx}/7] Invite without `{field}` → expect 400", soft=gaps):
+        async with async_step(f"[{idx}/7] Invite without `{field}` → expect 400", soft=gaps) as s:
             bad = {k: v for k, v in _member_payload().items() if k != field}
             resp = await portal.invite_team_member(bad, expected_status=None)
-            if resp.status_code != 400:
-                gaps.append(
-                    f"missing `{field}` was accepted with HTTP {resp.status_code} "
-                    "(required by DirectoryInvitePartnerUserDto) — confirm with BE"
-                )
-            else:
-                logger.info("CHECK missing `{}` → 400 → OK", field)
+            # Required by DirectoryInvitePartnerUserDto; confirm with BE.
+            s.check(f"HTTP status (missing `{field}`)", 400, resp.status_code)
 
-    async with async_step("[5/7] Invite with a role outside the enum → expect 400", soft=gaps):
+    async with async_step("[5/7] Invite with a role outside the enum → expect 400", soft=gaps) as s:
         resp = await portal.invite_team_member(
             {**_member_payload(), "role": "wizard"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(f"role='wizard' accepted with HTTP {resp.status_code} — confirm with BE")
-        else:
-            logger.info("CHECK invalid role → 400 → OK")
+        s.check("HTTP status (role='wizard')", 400, resp.status_code)
 
-    async with async_step("[6/7] Invite with a malformed email → expect 400", soft=gaps):
+    async with async_step("[6/7] Invite with a malformed email → expect 400", soft=gaps) as s:
         resp = await portal.invite_team_member(
             {**_member_payload(), "email": "not-an-email"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(
-                f"email='not-an-email' accepted with HTTP {resp.status_code} — confirm with BE"
-            )
-        else:
-            logger.info("CHECK malformed email → 400 → OK")
+        s.check("HTTP status (email='not-an-email')", 400, resp.status_code)
 
     # A ghost id is self-proving here: the endpoint under test is the one that must report
     # "not found", so no separate GET at a source service is needed (rule 3 exception).
-    async with async_step("[7/7] Read by ghost and malformed userId → expect 404 / 400", soft=gaps):
+    async with async_step(
+        "[7/7] Read by ghost and malformed userId → expect 404 / 400", soft=gaps
+    ) as s:
         ghost = "000000000000000000000000"
         resp = await portal.get_team_member(ghost, expected_status=None)
-        if resp.status_code < 400:
-            returned = (resp.json().get("data") or {}).get("userId")
-            gaps.append(
-                f"ghost userId {ghost} returned HTTP {resp.status_code} with userId="
-                f"{returned} instead of 404 — the path parameter is ignored (BUG-API-022), "
-                "so a caller reading a member it never asked for gets no error at all; "
-                "confirm with BE"
-            )
-        else:
-            logger.info("CHECK ghost userId → {} → OK", resp.status_code)
-
+        returned = (resp.json().get("data") or {}).get("_id") if resp.status_code < 400 else None
+        # A 2xx here means the endpoint answered for an id that does not exist; `returned`
+        # names whose record came back, which separates "ignored the path param" from
+        # "found nothing but still said 200".
+        s.check(
+            "HTTP status (ghost userId)",
+            "4xx (404 not found)",
+            f"{resp.status_code}" + (f" with userId={returned}" if returned else ""),
+            ok=resp.status_code >= 400,
+        )
         resp = await portal.get_team_member("not-an-id", expected_status=None)
-        if resp.status_code < 400:
-            gaps.append(
-                f"malformed userId 'not-an-id' returned HTTP {resp.status_code} instead of "
-                "400 invalid-id (BUG-API-022) — confirm with BE"
-            )
-        else:
-            logger.info("CHECK malformed userId → {} → OK", resp.status_code)
+        s.check(
+            "HTTP status (malformed userId)",
+            "4xx (400 invalid id)",
+            resp.status_code,
+            ok=resp.status_code >= 400,
+        )
 
     assert not gaps, "Validation gaps on /v1/partner/directory/users:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every invalid input refused with the correct code")
@@ -236,15 +232,21 @@ async def test_partner_api_partner_team_002(sa_partners_client, settings, create
 @pytest.mark.api
 @pytest.mark.regression
 async def test_partner_api_partner_team_003(
-    sa_partners_client, sa_deals_client, settings, created_resources
+    sa_partners_client,
+    sa_deals_client,
+    settings,
+    created_resources,
+    referral_portal,
+    channel_portal,
 ):
     """PARTNER_API_PARTNER_TEAM_003: team member deals and commissions - own records, scoped.
 
     The two per-member rollups under a team member:
-    ``GET /directory/users/{userId}/deals`` and ``/commissions``, both requiring a
-    ``partnerId`` query. Asserts the envelope, that a registered deal is reachable, that the
-    rollup DISCRIMINATES between members, and — the property that matters most — that another
-    partner cannot read these rows even by passing this partner's id in the query.
+    ``GET /directory/users/{userId}/deals`` and ``/commissions``. The partner comes from the
+    JWT — the ``partnerId`` query they used to require was validated then ignored
+    (BUG-API-054) and was dropped by BE PR #204 on 2026-10-29. Asserts the envelope, that a
+    registered deal is reachable, that the rollup DISCRIMINATES between members, and — the
+    property that matters most — that another partner cannot read these rows.
 
     The commissions leg asserts the CONTRACT only, and an empty ledger is legitimate rather
     than a failure. Winning a deal does NOT earn a commission: since the v1 cutover the row
@@ -253,18 +255,16 @@ async def test_partner_api_partner_team_003(
     attributed by ``wonTenantId`` and anchored on ``goLiveAt``. Automation cannot make a real
     payment, so a non-empty ledger is out of reach here by design, not blocked by a defect.
 
-    Precondition: an ACTIVE partner with a portal session, one invited member who registers
-    nothing, and one deal registered by the session user.
+    Precondition: the fixed Referral admin's portal session, one fixed VIEWER member (a
+    viewer cannot register deals, so it has none), and one deal registered by the admin.
     """
-    async with async_step("[1/7] Setup: partner + portal session + a member + a deal"):
-        portal, partner_id, session_user_id = await mint_partner_session(
-            sa_partners_client, settings
+    async with async_step("[1/6] Setup: admin session + a member + a deal"):
+        portal, partner_id, session_user_id = referral_portal
+        member = await fixed_member_session(
+            sa_partners_client, settings, role="viewer", partner="referral"
         )
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
-
-        member = _envelope(await portal.invite_team_member(_member_payload()))["data"]
-        member_id = member["userId"]
+        created_resources.add(member.portal.close)
+        member_id = member.user_id
 
         plan_id = await sa_deals_client.pick_billing_plan_id()
         deal = _envelope(await portal.register_deal(make_deal(None, plan_id, **make_prospect())))[
@@ -280,165 +280,129 @@ async def test_partner_api_partner_team_003(
             deal_id,
         )
 
-    async with async_step("[2/7] GET the session user's deals → envelope + the deal is there"):
-        body = _envelope(await portal.get_team_member_deals(session_user_id, partner_id))
+    async with async_step("[2/6] GET the session user's deals → envelope + the deal is there") as s:
+        body = _envelope(await portal.get_team_member_deals(session_user_id))
         rows = body["data"]
-        assert isinstance(rows, list), f"`data` must be a list, got {type(rows).__name__}"
-        assert isinstance(body.get("total"), int), "`total` must be an int"
         found = next((d for d in rows if d.get("_id") == deal_id), None)
-        assert found is not None, f"the deal just registered is absent from {len(rows)} row(s)"
-        logger.info("CHECK registered deal present → OK (total={})", body["total"])
+        s.check("data", "<list>", type(rows).__name__, ok=isinstance(rows, list))
+        s.check("total", "<int>", body.get("total"), ok=isinstance(body.get("total"), int))
+        s.check(
+            f"deal {deal_id} in the rows",
+            "<present>",
+            "<present>" if found else f"<absent from {len(rows)} row(s)>",
+            ok=found is not None,
+        )
+        assert found is not None, "the deal just registered is absent"  # inspected below
 
-    async with async_step("[3/7] Verify the deal row is well-formed and partner-scoped"):
-        for field in ("_id", "partnerId", "dealType", "status", "prospectName"):
-            assert field in found, f"deal row is missing `{field}`: {sorted(found)}"
-        assert str(found["partnerId"]) == str(partner_id), "deal belongs to another partner"
-        assert found["status"] in _DEAL_STATUSES, f"status outside the enum: {found['status']!r}"
-        leaked = sorted(k for k in found if any(s.lower() in k.lower() for s in _SENSITIVE))
-        assert not leaked, f"credential material exposed in a deal row: {leaked}"
-        logger.info("CHECK deal row typed, scoped, no credential field → OK")
+    async with async_step("[3/6] Verify the deal row is well-formed and partner-scoped") as s:
+        absent = [
+            f for f in ("_id", "partnerId", "dealType", "status", "prospectName") if f not in found
+        ]
+        s.check("deal row fields", "<all present>", absent or "<all present>", ok=not absent)
+        s.check("partnerId", str(partner_id), str(found.get("partnerId")))
+        s.check(
+            "status",
+            f"one of {sorted(_DEAL_STATUSES)}",
+            found.get("status"),
+            ok=found.get("status") in _DEAL_STATUSES,
+        )
+        leaked = sorted(k for k in found if any(w.lower() in k.lower() for w in _SENSITIVE))
+        s.check("credential fields", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[4/7] GET the member's commissions → valid envelope, empty is OK"):
-        body = _envelope(await portal.get_team_member_commissions(member_id, partner_id))
+    async with async_step("[4/6] GET the member's commissions → valid envelope, empty is OK") as s:
+        body = _envelope(await portal.get_team_member_commissions(member_id))
         rows = body["data"]
-        assert isinstance(rows, list), f"`data` must be a list, got {type(rows).__name__}"
-        assert isinstance(body.get("total"), int), "`total` must be an int"
         # Empty is the expected state until the tenant's first payment accrues a commission
-        # (see the docstring) — asserting "> 0" would make this TC fail for a reason that is
-        # not a defect.
-        logger.info("CHECK commissions envelope → OK (total={}, empty is valid)", body["total"])
+        # (see the docstring) — asserting "> 0" would fail for a reason that is not a defect.
+        s.check("data", "<list (empty is valid)>", type(rows).__name__, ok=isinstance(rows, list))
+        s.check("total", "<int>", body.get("total"), ok=isinstance(body.get("total"), int))
 
-    # The property worth the most here: a partnerId in the QUERY must not be able to widen
-    # what the caller sees. It holds — verified 2026-09-17, partner B gets an empty list.
-    async with async_step("[5/7] Another partner passing THIS partnerId must see nothing"):
-        other_portal, other_pid, other_uid = await mint_partner_session(
-            sa_partners_client, settings
-        )
-        created_resources.add(lambda: sa_partners_client.delete_partner(other_pid))
-        created_resources.add(other_portal.close)
+    # The property worth the most here: another org must not reach these rows by naming
+    # this org's member. Verified 2026-09-17 (empty list) and since 2026-10-20 (404).
+    async with async_step("[5/6] Another partner asking for THIS member must see nothing") as s:
+        other_portal, other_pid, _other_uid = channel_portal
+        assert other_pid != partner_id, "precondition: two different partners"
 
-        body = _envelope(await other_portal.get_team_member_deals(session_user_id, partner_id))
-        assert body["data"] == [], (
-            f"CROSS-PARTNER LEAK: partner {other_pid} passed partnerId={partner_id} in the query "
-            f"and received {len(body['data'])} of its deals. The JWT must win over the query."
+        # Two answers keep the other partner's deals private: 404 (the member is not found in
+        # the CALLER's org — what the BE has answered since 2026-10-20, and the stronger one,
+        # because it does not even confirm the member exists) or 200 with no rows. Only a 200
+        # that carries rows is a leak.
+        resp = await other_portal.get_team_member_deals(session_user_id, expected_status=None)
+        leaked_rows = len(_envelope(resp)["data"]) if resp.status_code == 200 else 0
+        # The JWT must win over the query: a 200 that carries rows is a CROSS-PARTNER LEAK.
+        s.check(
+            "cross-partner read",
+            "404 or an empty 200",
+            f"{resp.status_code}"
+            + (f" with {leaked_rows} row(s)" if resp.status_code == 200 else ""),
+            ok=resp.status_code == 404 or (resp.status_code == 200 and leaked_rows == 0),
         )
-        logger.info("CHECK cross-partner read refused (empty) → OK")
 
-    async with async_step("[6/7] The rollup must DISCRIMINATE between members"):
-        mine = _envelope(await portal.get_team_member_deals(session_user_id, partner_id))["data"]
-        theirs = _envelope(await portal.get_team_member_deals(member_id, partner_id))["data"]
-        assert [d.get("_id") for d in theirs] != [d.get("_id") for d in mine], (
-            f"GET /directory/users/{{userId}}/deals ignores the path parameter: the member "
-            f"{member_id} registered NO deals, yet asking for it returns the same "
-            f"{len(theirs)} row(s) as the session user who registered them. A ghost userId "
-            "returns them too. The deal record carries no registeredBy/createdBy field at all, "
-            "so per-member attribution may not exist in the data model rather than the filter "
-            "being broken. Partner scoping is intact (step 5). BUG-API-023, confirm with BE."
+    async with async_step("[6/6] The rollup must DISCRIMINATE between members") as s:
+        mine = _envelope(await portal.get_team_member_deals(session_user_id))["data"]
+        theirs = _envelope(await portal.get_team_member_deals(member_id))["data"]
+        # The member registered NO deals; getting the session user's rows back means the
+        # path parameter is ignored (a ghost userId returns them too). The deal record has
+        # no registeredBy/createdBy, so attribution may be missing from the data model.
+        # Partner scoping is intact (step 5). BUG-API-023, confirm with BE.
+        s.check(
+            f"member {member_id} deals",
+            "<differ from the session user's>",
+            f"{len(theirs)} row(s), same as session user: "
+            f"{[d.get('_id') for d in theirs] == [d.get('_id') for d in mine]}",
+            ok=[d.get("_id") for d in theirs] != [d.get("_id") for d in mine],
         )
-        logger.info("CHECK per-member rollup discriminates → OK")
-
-    async with async_step("[7/7] The partnerId query must not widen the result either"):
-        foreign = _envelope(await portal.get_team_member_deals(session_user_id, other_pid))["data"]
-        assert foreign == [], (
-            f"passing partnerId={other_pid} (another partner) returned {len(foreign)} row(s) "
-            "of THIS partner's deals — the query parameter is validated as a mongodb id and "
-            "then ignored. Not a leak (the JWT still bounds it), but the parameter is a lie. "
-            "BUG-API-023, confirm with BE."
-        )
-        logger.info("CHECK foreign partnerId returns nothing → OK")
 
     logger.info("RESULT: per-member rollups verified for partner {}", partner_id)
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_team_004(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_team_004(referral_portal):
     """PARTNER_API_PARTNER_TEAM_004: team member deals/commissions invalid - correct rejection.
 
-    Negative counterpart of _003: the required ``partnerId`` query missing, an invalid status
-    enum, and ghost / malformed ids in both the path and the query. All cases run and failures
-    are collected, so one broken rule does not hide the others.
+    Negative counterpart of _003: an invalid status enum, and ghost / malformed userIds. The
+    ``partnerId`` query cases are gone with the parameter itself (BE PR #204, 2026-10-29 — it
+    was validated then ignored, BUG-API-054 / BUG-API-058). All cases run and failures are
+    collected, so one broken rule does not hide the others.
 
     A ghost userId is self-proving here (rule 3 exception): the endpoint under test is the one
     that must report "not found", so no separate GET at a source service is needed.
     """
-    async with async_step("[1/6] Setup: partner + portal session"):
-        portal, partner_id, session_user_id = await mint_partner_session(
-            sa_partners_client, settings
-        )
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/3] Setup: the fixed Referral admin's portal session"):
+        portal, partner_id, session_user_id = referral_portal
         logger.info("SETUP: partner={} sessionUser={}", partner_id, session_user_id)
 
     gaps: list[str] = []
 
-    async with async_step("[2/6] Omit the REQUIRED partnerId query → expect 400", soft=gaps):
-        legs = {
-            "deals": portal.get_team_member_deals,
-            "commissions": portal.get_team_member_commissions,
-        }
-        for leg, call in legs.items():
-            # partner_id=None omits the parameter — the client builds the query, so this
-            # negative stays behind a named method (no raw path in a test).
-            resp = await call(session_user_id, None, expected_status=None)
-            if resp.status_code != 400:
-                gaps.append(f"{leg} without partnerId answered {resp.status_code}, expected 400")
-            else:
-                logger.info("CHECK {} without partnerId → 400 → OK", leg)
-
     async with async_step(
-        "[3/6] Invalid status enum → expect 400 naming the allowed values", soft=gaps
-    ):
+        "[2/3] Invalid status enum → expect 400 naming the allowed values", soft=gaps
+    ) as s:
         resp = await portal.get_team_member_deals(
-            session_user_id, partner_id, params={"status": "bogus"}, expected_status=None
+            session_user_id, params={"status": "bogus"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(f"status='bogus' answered {resp.status_code}, expected 400")
-        else:
-            body = resp.text
-            missing = [s for s in _DEAL_STATUSES if s not in body]
-            if missing:
-                gaps.append(f"the 400 for a bad status does not list {missing}")
-            else:
-                logger.info("CHECK invalid status → 400 listing every allowed value → OK")
-
-    async with async_step("[4/6] Malformed partnerId → expect 400", soft=gaps):
-        resp = await portal.get_team_member_deals(
-            session_user_id, "not-an-id", expected_status=None
-        )
-        if resp.status_code != 400:
-            gaps.append(f"partnerId='not-an-id' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed partnerId → 400 → OK")
-
-    async with async_step("[5/6] Ghost and malformed userId → expect 404 / 400", soft=gaps):
-        for label, uid, want in (("ghost", _GHOST, 404), ("malformed", "not-an-id", 400)):
-            resp = await portal.get_team_member_deals(uid, partner_id, expected_status=None)
-            if resp.status_code != want:
-                n = len((resp.json().get("data") or []) if resp.status_code < 400 else [])
-                gaps.append(
-                    f"{label} userId answered {resp.status_code} with {n} row(s), expected "
-                    f"{want} — the path parameter is ignored (BUG-API-023), so a member that "
-                    "does not exist reads as one that simply has no records. This partner has "
-                    "no deals, so nothing was disclosed here; _003 shows the same call "
-                    "returning another member's deals when there ARE any. Confirm with BE"
-                )
-            else:
-                logger.info("CHECK {} userId → {} → OK", label, want)
-
-    async with async_step(
-        "[6/6] Ghost partnerId → expect 404, never this partner's rows", soft=gaps
-    ):
-        resp = await portal.get_team_member_deals(session_user_id, _GHOST, expected_status=None)
-        if resp.status_code < 400:
-            n = len(resp.json().get("data") or [])
-            gaps.append(
-                f"a ghost partnerId answered {resp.status_code} with {n} row(s) instead of 404 "
-                "— the query parameter is validated as a mongodb id and then ignored "
-                "(BUG-API-023); confirm with BE"
+        s.check("HTTP status (status='bogus')", 400, resp.status_code)
+        if resp.status_code == 400:
+            missing = [x for x in _DEAL_STATUSES if x not in resp.text]
+            s.check(
+                "400 lists the allowed values",
+                sorted(_DEAL_STATUSES),
+                f"missing {missing}" if missing else sorted(_DEAL_STATUSES),
+                ok=not missing,
             )
-        else:
-            logger.info("CHECK ghost partnerId → {} → OK", resp.status_code)
+
+    async with async_step("[3/3] Ghost and malformed userId → expect 404 / 400", soft=gaps) as s:
+        # Passed since 2026-10-26: the {userId} path parameter is validated again, which
+        # closed BUG-API-023 (positive side, _003) and BUG-API-032 (this step).
+        for label, uid, want in (("ghost", _GHOST, 404), ("malformed", "not-an-id", 400)):
+            resp = await portal.get_team_member_deals(uid, expected_status=None)
+            n = len((resp.json().get("data") or []) if resp.status_code < 400 else [])
+            s.check(
+                f"HTTP status ({label} userId)",
+                want,
+                f"{resp.status_code}" + (f" with {n} row(s)" if resp.status_code < 400 else ""),
+                ok=resp.status_code == want,
+            )
 
     assert not gaps, (
         "Validation gaps on /v1/partner/directory/users/{userId}/{deals,commissions}:\n  - "
@@ -449,113 +413,112 @@ async def test_partner_api_partner_team_004(sa_partners_client, settings, create
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_team_005(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_team_005(
+    sa_partners_client, settings, created_resources, referral_portal
+):
     """PARTNER_API_PARTNER_TEAM_005: reset a member's password and unlock a locked member.
 
-    Both actions are verified by their EFFECT on login, not by the 2xx alone: the invite's
-    ``tempPassword`` is the member's real login password, so the suite can prove the old one
-    stopped working and the new one works. No mailbox access is needed or implied.
+    Both actions are verified by their EFFECT on login, not by the 2xx alone: the member's
+    current password is the temp one its SA reset just issued, so the suite can prove the old
+    one stopped working and the new one works. No mailbox access is needed or implied.
 
     Lockout threshold measured 2026-09-17: the 4th consecutive wrong password is refused with
     "Too many failed login attempts. Try again in 30 minutes." — which is exactly why this TC
     uses a member it creates for itself.
 
-    Precondition: an ACTIVE partner with a portal session and a THROWAWAY member. Never the
-    shared portal account: locking or resetting that one breaks every other partner test for
-    the next 30 minutes.
+    Precondition: the fixed Referral admin's portal session and a fixed test member of the
+    same partner, reset first. Never the admin login itself: locking or resetting that one
+    breaks every other partner test for the next 30 minutes.
     """
-    async with async_step("[1/8] Setup: partner + portal session + a throwaway member"):
-        portal, partner_id, _session_user_id = await mint_partner_session(
-            sa_partners_client, settings
-        )
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
-
-        member = _envelope(await portal.invite_team_member(_member_payload()))["data"]
-        user_id, email, old_password = member["userId"], member["email"], member.get("tempPassword")
-        assert old_password, "the invite must return a tempPassword to log in with"
+    async with async_step("[1/8] Setup: admin session + a fixed test member"):
+        portal, _partner_id, _session_user_id = referral_portal
+        member = await fixed_member_session(sa_partners_client, settings, partner="referral")
+        created_resources.add(member.portal.close)
+        user_id, email, old_password = member.user_id, member.email, member.password
 
         anon = portal_client(settings)
         created_resources.add(anon.close)
-        logger.info("SETUP: throwaway member={} email={}", user_id, email)
+        logger.info("SETUP: test member={} email={}", user_id, email)
 
-    async with async_step("[2/8] Baseline: the member can log in with the invite password"):
+    async with async_step("[2/8] Baseline: the member can log in with its current password") as s:
         resp = await anon.login(email, old_password, expected_status=None)
-        assert resp.status_code == 200, (
-            f"precondition failed: a freshly invited member cannot log in (HTTP "
-            f"{resp.status_code}) — the rest of this TC would prove nothing"
-        )
-        logger.info("CHECK invited member logs in → OK")
+        # Precondition: without this the rest of the TC would prove nothing.
+        s.check("login HTTP status (current password)", 200, resp.status_code)
 
-    async with async_step("[3/8] Reset the password → 200 with a NEW credential"):
+    async with async_step("[3/8] Reset the password → 200 with a NEW credential") as s:
         data = _envelope(await portal.reset_team_member_password(user_id))["data"]
         new_password = data.get("tempPassword")
-        assert new_password, f"reset must return the new tempPassword: {sorted(data)}"
-        assert new_password != old_password, "reset returned the SAME password — nothing changed"
-        assert data.get("userId") == user_id, "reset answered about a different user"
-        logger.info("CHECK reset returned a new credential → OK")
+        s.check(
+            "tempPassword", "<returned>", "***" if new_password else None, ok=bool(new_password)
+        )
+        s.check(
+            "tempPassword differs from the old one",
+            True,
+            new_password != old_password,
+        )
+        s.check("userId", user_id, data.get("userId"))
 
-    async with async_step("[4/8] The OLD password must stop working"):
+    async with async_step("[4/8] The OLD password must stop working") as s:
         resp = await anon.login(email, old_password, expected_status=None)
         # Two different failures, reported separately. Only a 2xx means the old password still
-        # authenticates; any other non-401 means it WAS rejected, just with the wrong status
-        # (2026-10-14: 400 "Invalid credentials") — the old message called that "still
-        # authenticates", which sent the reader after a reset defect that does not exist.
-        assert resp.status_code >= 300, (
-            f"the old password still authenticates (HTTP {resp.status_code}) — the reset did "
-            "not take effect, so the endpoint reports success it did not deliver"
+        # authenticates (the reset did not take effect); any other non-401 means it WAS
+        # rejected, just with the wrong status (2026-10-14: 400 "Invalid credentials").
+        s.check(
+            "old password still authenticates",
+            False,
+            resp.status_code < 300,
         )
-        assert resp.status_code == 401, (
-            f"the old password is rejected, but with HTTP {resp.status_code} instead of 401 "
-            f"({resp.text[:120]}) — a failed authentication must answer 401"
+        s.check(
+            "login HTTP status (old password)",
+            401,
+            f"{resp.status_code} {resp.text[:80]}" if resp.status_code != 401 else 401,
+            ok=resp.status_code == 401,
         )
-        logger.info("CHECK old password → 401 → OK")
 
-    async with async_step("[5/8] The NEW password must work"):
+    async with async_step("[5/8] The NEW password must work") as s:
         resp = await anon.login(email, new_password, expected_status=None)
-        assert resp.status_code == 200, (
-            f"the password returned by reset does not authenticate (HTTP {resp.status_code}) — "
-            "the admin would hand the member a credential that does not work"
-        )
-        logger.info("CHECK new password → 200 → OK")
+        # Otherwise the admin hands the member a credential that does not work.
+        s.check("login HTTP status (new password)", 200, resp.status_code)
 
-    async with async_step("[6/8] Lock the member out with wrong passwords"):
+    async with async_step("[6/8] Lock the member out with wrong passwords") as s:
         locked = None
         for attempt in range(1, _LOCKOUT_PROBE_MAX + 1):
             resp = await anon.login(email, "WrongPassword!123", expected_status=None)
             if "too many failed" in resp.text.lower():
                 locked = attempt
                 break
-        assert locked, (
-            f"{_LOCKOUT_PROBE_MAX} wrong passwords did not lock the account — there is nothing "
-            "for unlock to clear, and brute-force is unthrottled. Confirm with BE"
+        # No lockout = nothing for unlock to clear, and brute-force is unthrottled.
+        s.check(
+            f"account locked within {_LOCKOUT_PROBE_MAX} wrong attempts",
+            "<locked>",
+            f"locked after {locked}" if locked else "<never locked>",
+            ok=bool(locked),
         )
-        logger.info("CHECK locked after {} wrong attempt(s) → OK", locked)
 
-    async with async_step("[7/8] The CORRECT password is refused while locked"):
+    async with async_step("[7/8] The CORRECT password is refused while locked") as s:
         resp = await anon.login(email, new_password, expected_status=None)
-        assert resp.status_code != 200, (
-            "the correct password still logs in while the account is locked — the lockout is "
-            "cosmetic"
+        # A 200 here would make the lockout cosmetic.
+        s.check(
+            "login HTTP status (correct password, locked)",
+            "not 200",
+            resp.status_code,
+            ok=resp.status_code != 200,
         )
-        logger.info("CHECK correct password refused while locked → {} → OK", resp.status_code)
 
-    async with async_step("[8/8] Unlock → the member can log in again"):
+    async with async_step("[8/8] Unlock → the member can log in again") as s:
         data = _envelope(await portal.unlock_team_member(user_id))["data"]
-        assert data.get("userId") == user_id, "unlock answered about a different user"
+        s.check("userId", user_id, data.get("userId"))
         resp = await anon.login(email, new_password, expected_status=None)
-        assert resp.status_code == 200, (
-            f"unlock returned success but the member still cannot log in (HTTP "
-            f"{resp.status_code}) — the lockout was not cleared"
-        )
-        logger.info("CHECK unlock cleared the lockout → OK")
+        s.check("login HTTP status after unlock", 200, resp.status_code)
 
     logger.info("RESULT: reset-password and unlock both verified by their effect on login")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_team_009(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_team_009(
+    sa_partners_client, settings, created_resources, referral_portal
+):
     """PARTNER_API_PARTNER_TEAM_009: reset-password / unlock invalid target and repeat.
 
     Negative counterpart of _005: a ghost userId, a malformed one, and what a REPEAT does.
@@ -567,77 +530,71 @@ async def test_partner_api_partner_team_009(sa_partners_client, settings, create
 
     Ghost ids are self-proving: the endpoint under test is the one that must report them.
     """
-    async with async_step("[1/5] Setup: partner + portal session + a throwaway member"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
-
-        member = _envelope(await portal.invite_team_member(_member_payload()))["data"]
-        user_id, email = member["userId"], member["email"]
+    async with async_step("[1/5] Setup: admin session + a fixed test member"):
+        portal, _partner_id, _uid = referral_portal
+        member = await fixed_member_session(sa_partners_client, settings, partner="referral")
+        created_resources.add(member.portal.close)
+        user_id, email = member.user_id, member.email
         anon = portal_client(settings)
         created_resources.add(anon.close)
-        logger.info("SETUP: throwaway member={}", user_id)
+        logger.info("SETUP: test member={}", user_id)
 
     gaps: list[str] = []
 
-    async with async_step("[2/5] Ghost userId on both endpoints → must be refused", soft=gaps):
+    async with async_step("[2/5] Ghost userId on both endpoints → must be refused", soft=gaps) as s:
+        # 400 rather than 404 is the service-wide ghost-id convention (the shared
+        # Method.findById raises BadRequestException). Refusal is what matters here; the
+        # status-code family is tracked separately, not re-filed per endpoint.
         for label, call in (
             ("reset-password", portal.reset_team_member_password),
             ("unlock", portal.unlock_team_member),
         ):
             resp = await call(_GHOST, expected_status=None)
-            if resp.status_code < 400:
-                gaps.append(f"{label} accepted a ghost userId with HTTP {resp.status_code}")
-            elif "not found" not in resp.text.lower():
-                gaps.append(f"{label} refused a ghost userId without saying not-found")
-            else:
-                # 400 rather than 404 is the service-wide ghost-id convention (the shared
-                # Method.findById raises BadRequestException). Refusal is what matters here;
-                # the status-code family is tracked separately, not re-filed per endpoint.
-                logger.info("CHECK {} ghost userId → {} not-found → OK", label, resp.status_code)
+            s.check(
+                f"{label} ghost userId",
+                "4xx saying 'not found'",
+                f"{resp.status_code} {resp.text[:60]}",
+                ok=resp.status_code >= 400 and "not found" in resp.text.lower(),
+            )
 
-    async with async_step("[3/5] Malformed userId on both endpoints → 400 invalid-id", soft=gaps):
+    async with async_step(
+        "[3/5] Malformed userId on both endpoints → 400 invalid-id", soft=gaps
+    ) as s:
         for label, call in (
             ("reset-password", portal.reset_team_member_password),
             ("unlock", portal.unlock_team_member),
         ):
             resp = await call("not-an-id", expected_status=None)
-            if resp.status_code != 400:
-                gaps.append(f"{label} answered {resp.status_code} for a malformed id, expected 400")
-            else:
-                logger.info("CHECK {} malformed userId → 400 → OK", label)
+            s.check(f"HTTP status ({label}, malformed userId)", 400, resp.status_code)
 
     async with async_step(
         "[4/5] Repeat reset → a DIFFERENT password each time, both usable", soft=gaps
-    ):
+    ) as s:
         first = _envelope(await portal.reset_team_member_password(user_id))["data"]["tempPassword"]
         second = _envelope(await portal.reset_team_member_password(user_id))["data"]["tempPassword"]
-        if first == second:
-            gaps.append("two consecutive resets returned the SAME password — confirm with BE")
-        else:
+        s.check("second reset issues a different password", True, first != second)
+        if first != second:
             resp = await anon.login(email, first, expected_status=None)
-            if resp.status_code == 200:
-                gaps.append(
-                    "the password from the FIRST reset still works after a second reset — a "
-                    "re-issued credential must supersede the previous one; confirm with BE"
-                )
-            else:
-                logger.info("CHECK repeat reset supersedes the previous credential → OK")
+            # A re-issued credential must supersede the previous one; confirm with BE.
+            s.check(
+                "login with the FIRST reset's password",
+                "refused (superseded)",
+                resp.status_code,
+                ok=resp.status_code != 200,
+            )
 
     async with async_step(
         "[5/5] Repeat unlock on a member that is not locked → no-op, no 5xx", soft=gaps
-    ):
+    ) as s:
+        # Clearing nothing should be a no-op, not an error; confirm with BE.
         for n in (1, 2):
             resp = await portal.unlock_team_member(user_id, expected_status=None)
-            if resp.status_code >= 500:
-                gaps.append(f"unlock #{n} on an unlocked member returned {resp.status_code}")
-            elif resp.status_code >= 400:
-                gaps.append(
-                    f"unlock #{n} on an unlocked member was refused with {resp.status_code}; "
-                    "clearing nothing should be a no-op, not an error — confirm with BE"
-                )
-        if not gaps:
-            logger.info("CHECK repeated unlock is a no-op → OK")
+            s.check(
+                f"HTTP status (unlock #{n}, not locked)",
+                "2xx/3xx (no-op)",
+                resp.status_code,
+                ok=resp.status_code < 400,
+            )
 
     assert not gaps, (
         "Gaps on /v1/partner/directory/users/{userId}/{reset-password,unlock}:\n  - "
@@ -648,7 +605,7 @@ async def test_partner_api_partner_team_009(sa_partners_client, settings, create
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_team_008(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_team_008(sa_partners_client, referral_portal, created_resources):
     """PARTNER_API_PARTNER_TEAM_008: invite the same email twice - rejected, no duplicate member.
 
     Rule 8 requires a POST that CREATES a resource to state what a repeat does. Probed on
@@ -659,38 +616,165 @@ async def test_partner_api_partner_team_008(sa_partners_client, settings, create
     Its own TC rather than a trailing step of _001: a duplicate failing there would paint the
     whole create path red and read like "invite is broken".
     """
-    async with async_step("[1/4] Setup: mint an active partner + portal session"):
-        portal, partner_id, _session_user_id = await mint_partner_session(
-            sa_partners_client, settings
-        )
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/4] Setup: the fixed Referral admin's portal session"):
+        portal, partner_id, _session_user_id = referral_portal
         logger.info("SETUP: partner_id={}", partner_id)
 
     payload = _member_payload()
     logger.info("SETUP: email to be invited twice → '{}'", payload["email"])
 
-    async with async_step("[2/4] First invite → 201"):
+    async with async_step("[2/4] First invite → 201") as s:
         first = _envelope(await portal.invite_team_member(payload))["data"]
-        assert first.get("userId"), "the first invite must create the member"
-        logger.info("CHECK first invite created userId={} → OK", first["userId"])
+        s.check("userId", "<created>", first.get("userId"), ok=bool(first.get("userId")))
+        if first.get("userId"):
+            created_resources.add(
+                lambda: sa_partners_client.cancel_partner_user_invitation(
+                    first["userId"], expected_status=None
+                )
+            )
 
-    async with async_step("[3/4] Second invite, same email → expect 409 Conflict"):
+    async with async_step("[3/4] Second invite, same email → expect 409 Conflict") as s:
         resp = await portal.invite_team_member(payload, expected_status=None)
-        assert resp.status_code == 409, (
-            f"a repeated invite answered HTTP {resp.status_code}, expected 409 Conflict. "
-            "Either the duplicate rule changed or a second member was created — confirm "
-            f"with BE. Body: {resp.text[:200]}"
+        # Otherwise the duplicate rule changed or a second member was created.
+        s.check(
+            "HTTP status (repeat invite)",
+            409,
+            f"{resp.status_code} {resp.text[:100]}" if resp.status_code != 409 else 409,
+            ok=resp.status_code == 409,
         )
-        logger.info("CHECK duplicate invite → 409 → OK")
 
-    async with async_step("[4/4] Verify the directory still holds exactly ONE such member"):
+    async with async_step("[4/4] Verify the directory still holds exactly ONE such member") as s:
         rows = _envelope(await portal.list_team_members(params={"limit": 50}))["data"]
         same = [r for r in rows if r.get("email") == payload["email"]]
-        assert len(same) == 1, (
-            f"expected exactly 1 member with {payload['email']}, found {len(same)} — "
-            "the rejected invite still wrote a row"
-        )
-        logger.info("CHECK exactly one member with that email → OK")
+        # More than one means the rejected invite still wrote a row.
+        s.check(f"members with {payload['email']}", 1, len(same))
 
     logger.info("RESULT: duplicate invite rejected with 409 and no second member created")
+
+
+@pytest.mark.api
+@pytest.mark.regression
+async def test_partner_api_partner_team_010(
+    sa_partners_client, settings, created_resources, referral_portal, channel_portal
+):
+    """PARTNER_API_PARTNER_TEAM_010: a partner admin disables its own members, within its own authority.
+
+    The partner-admin twin of the SA route, and the interesting part is where its authority
+    STOPS. Three boundaries, each a different failure if it leaks:
+
+    * disabling yourself is refused, or an admin can lock the org out of itself;
+    * a member of another partner answers the same 404 as an id that never existed, or the
+      directory becomes a way to enumerate other orgs' user ids;
+    * a user that SA disabled must NOT be re-enabled from the partner side — otherwise an
+      SA-level lock (compliance, security) is undone by the very org it was aimed at.
+
+    Org A is the fixed Referral admin acting on two of its fixed test members; org B is the
+    fixed Channel admin. Every member this TC locks is re-enabled by the next test's reset.
+
+    All cases run and failures are collected.
+    """
+    gaps: list[str] = []
+
+    async with async_step("[1/7] Setup: two partner orgs, each with a portal session"):
+        portal, pid, admin_id = referral_portal
+        member = await fixed_member_session(
+            sa_partners_client, settings, partner="referral", index=0
+        )
+        created_resources.add(member.portal.close)
+        member_id = member.user_id
+        second = await fixed_member_session(
+            sa_partners_client, settings, partner="referral", index=1
+        )
+        created_resources.add(second.portal.close)
+        second_id = second.user_id
+
+        other_portal, other_pid, other_admin_id = channel_portal
+        assert other_pid != pid, "precondition: two different partners"
+        logger.info(
+            "SETUP: org A partner={} admin={} member={} | org B partner={} admin={}",
+            pid,
+            admin_id,
+            member_id,
+            other_pid,
+            other_admin_id,
+        )
+
+    async with async_step("[2/7] An admin disables a member of its OWN org → 200") as s:
+        resp = await portal.disable_team_member(
+            member_id, {"reason": "QA automation: PARTNER_API_PARTNER_TEAM_010"}
+        )
+        body = (resp.json() or {}).get("data") or {}
+        s.check("HTTP status (disable own member)", 200, resp.status_code)
+        logger.info("member status after disable: {}", body.get("status"))
+
+    async with async_step("[3/7] Disabling YOURSELF is refused", soft=gaps) as s:
+        resp = await portal.disable_team_member(
+            admin_id, {"reason": "QA probe"}, expected_status=None
+        )
+        if resp.status_code < 300:
+            # The shared admin locked itself out: put it back before anything else runs.
+            await sa_partners_client.enable_partner_user(admin_id, expected_status=None)
+        # Otherwise an org could lock itself out with no way back in; confirm with BE.
+        s.check("HTTP status (disable self)", 400, resp.status_code)
+
+    async with async_step("[4/7] A member of ANOTHER org is refused like a ghost", soft=gaps) as s:
+        codes = {}
+        for label, uid in (("foreign", other_admin_id), ("ghost", _GHOST)):
+            resp = await portal.disable_team_member(
+                uid, {"reason": "QA probe"}, expected_status=None
+            )
+            codes[label] = resp.status_code
+            # A 200 on the foreign user is a CROSS-ORG write into partner other_pid.
+            s.check(
+                f"disable {label} user {uid}",
+                "refused (4xx, never 200/5xx)",
+                f"{resp.status_code} {resp.text[:80]}"
+                if resp.status_code == 200
+                else resp.status_code,
+                ok=resp.status_code != 200 and resp.status_code < 500,
+            )
+        # A difference tells a caller which user ids exist in other orgs.
+        s.check("foreign vs ghost refusal", "<identical>", codes, ok=len(set(codes.values())) <= 1)
+
+    async with async_step(
+        "[5/7] The disabled member is enabled again by its own admin", soft=gaps
+    ) as s:
+        resp = await portal.enable_team_member(member_id, expected_status=None)
+        # An org must be able to undo its own action.
+        s.check("HTTP status (re-enable own member)", 200, resp.status_code)
+
+    async with async_step(
+        "[6/7] A user SA disabled is NOT re-enabled from the partner side", soft=gaps
+    ) as s:
+        await sa_partners_client.disable_partner_user(
+            member_id, reason="QA automation: SA-level lock for PARTNER_API_PARTNER_TEAM_010"
+        )
+        resp = await portal.enable_team_member(member_id, expected_status=None)
+        # An SA-level lock is an authority the targeted org must not undo — otherwise a
+        # compliance/security suspension lasts only until the partner notices.
+        s.check(
+            "HTTP status (partner enables an SA-disabled user)",
+            "409 'Contact your programme manager'",
+            resp.status_code,
+            ok=resp.status_code == 409,
+        )
+
+    async with async_step(
+        "[7/7] An SA lock takes authority even over an already-locked user", soft=gaps
+    ) as s:
+        # Order of operations must not decide who owns a lock. Until 2026-11 an SA lock on a
+        # user the partner had ALREADY disabled stayed partner-owned, so the org could enable
+        # the user again (BUG-API-053, fixed — 409 since run_20261103_123019).
+        await portal.disable_team_member(second_id, {"reason": "QA automation: partner lock first"})
+        sa_resp = await sa_partners_client.disable_partner_user(
+            second_id, reason="QA automation: SA lock on an already-disabled user"
+        )
+        resp = await portal.enable_team_member(second_id, expected_status=None)
+        s.check(
+            f"HTTP status (partner re-enables; SA disable answered {sa_resp.status_code})",
+            409,
+            resp.status_code,
+        )
+
+    assert not gaps, "Partner-admin disable/enable authority gaps:\n  - " + "\n  - ".join(gaps)
+    logger.info("RESULT: a partner admin acts within its own org and cannot undo an SA lock")

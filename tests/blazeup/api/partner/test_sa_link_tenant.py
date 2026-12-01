@@ -21,7 +21,7 @@ Every case runs against a deal this TC created itself, and nothing is ever succe
 import pytest
 from loguru import logger
 
-from utils.data_factory import make_deal, make_prospect, make_win_intake
+from utils.data_factory import make_deal, make_prospect, make_win_intake, unique_email
 from utils.log_helper import async_step
 from utils.partner_portal import mint_partner_session
 
@@ -45,9 +45,7 @@ def _body(**overrides) -> dict:
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_deal_registration_pipeline_037(
-    sa_partners_client, sa_deals_client, settings, created_resources
-):
+async def test_partner_api_deal_registration_pipeline_037(referral_portal, sa_deals_client):
     """PARTNER_API_DEAL_REGISTRATION_PIPELINE_037: link-tenant guards - every invalid link refused.
 
     Walks the guards in the order the service applies them, each with a payload that is valid in
@@ -62,9 +60,7 @@ async def test_partner_api_deal_registration_pipeline_037(
     WON deal (for the guards past it). All cases run and failures are collected.
     """
     async with async_step("[1/7] Setup: a registered deal and a won deal"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+        portal, partner_id, _uid = referral_portal
 
         plan_id = await sa_deals_client.pick_billing_plan_id()
         registered = (
@@ -88,9 +84,12 @@ async def test_partner_api_deal_registration_pipeline_037(
             win_intake=make_win_intake(
                 plan_id,
                 tenant_domain=won_payload["tenantDomain"],
+                industry_id=await sa_deals_client.pick_industry_id(),
                 companyWebsite="https://qa-auto-link-tenant.example.com",
                 adminLastName="LinkTenant",
-                adminEmail="qa.auto+linktenant@mailinator.com",
+                # Unique per run: the win provisions a real tenant, and a repeated admin email
+                # is refused 409 [EMAIL_CONFLICT] (run_20261020_163527).
+                adminEmail=unique_email(),
                 companyName="QA-AUTO LinkTenant Co",
                 numberOfEmployee=10,
                 actualAcvCents=1_000_000,
@@ -98,72 +97,62 @@ async def test_partner_api_deal_registration_pipeline_037(
         )
         assert win_result.data.get("status") == "won", "precondition: the deal must reach WON"
         closed_at = win_result.data.get("closedAt")
+        # The baseline every refused call is measured against. Since 2026-10-20 the win
+        # provisions the tenant itself, inside the /win call: run_20261020_160508 created
+        # tenant 000371 "QA-AUTO LinkTenant Co" (this TC's companyName) at 16:07:37, before
+        # /win returned and before the first link attempt. So a won deal may already carry a
+        # wonTenantId here — what matters is that the refused links do not CHANGE it.
+        baseline = (await sa_deals_client.get_deal(won_id)).data
+        before = (baseline.get("wonTenantId"), baseline.get("provisioningState"))
         logger.info(
-            "SETUP: partner={} registered={} won={} closedAt={}",
+            "SETUP: partner={} registered={} won={} closedAt={} wonTenantId={} provisioning={}",
             partner_id,
             registered_id,
             won_id,
             closed_at,
+            before[0],
+            before[1],
         )
 
     gaps: list[str] = []
 
-    async with async_step("[2/7] Guard 2: a deal that is not WON cannot be linked", soft=gaps):
-        resp = await sa_deals_client.link_tenant(registered_id, _body(), expected_status=None)
-        if resp.status_code < 400:
-            gaps.append(
-                f"linking a REGISTERED deal answered {resp.status_code} — only a won deal has a "
-                "tenant to link, so this would attribute a client to a deal that never closed"
-            )
-        elif resp.status_code >= 500:
-            gaps.append(f"linking a registered deal crashed the service ({resp.status_code})")
-        else:
-            logger.info("CHECK non-WON deal → {} → OK", resp.status_code)
+    def _refused(s, label: str, resp) -> bool:
+        """4xx = refused; a 2xx would link it, a 5xx is a crash."""
+        ok = 400 <= resp.status_code < 500
+        s.check(label, "4xx (refused, not 2xx, not 5xx)", resp.status_code, ok=ok)
+        return ok
 
-    async with async_step("[3/7] Guard 3: a tenant that does not exist is refused", soft=gaps):
+    async with async_step("[2/7] Guard 2: a deal that is not WON cannot be linked", soft=gaps) as s:
+        # Only a won deal has a tenant; linking a registered one attributes a never-closed deal.
+        resp = await sa_deals_client.link_tenant(registered_id, _body(), expected_status=None)
+        _refused(s, "HTTP status (REGISTERED deal)", resp)
+
+    async with async_step("[3/7] Guard 3: a tenant that does not exist is refused", soft=gaps) as s:
+        # Accepted would point the deal (and its commission) at a tenant that does not exist.
         resp = await sa_deals_client.link_tenant(won_id, _body(), expected_status=None)
-        if resp.status_code < 400:
-            gaps.append(
-                f"a fabricated tenantId ({_GHOST_TENANT!r}) was ACCEPTED with "
-                f"{resp.status_code} — the deal now points at a tenant that does not exist and "
-                "its commission is attributed to nothing"
-            )
-        elif resp.status_code >= 500:
-            gaps.append(f"a ghost tenantId crashed the service ({resp.status_code})")
-        elif "not exist" not in resp.text.lower() and _GHOST_TENANT not in resp.text:
-            gaps.append(
-                f"the {resp.status_code} does not say the tenant is unknown: {resp.text[:160]}"
-            )
-        else:
-            logger.info("CHECK ghost tenantId → {} → OK", resp.status_code)
+        if _refused(s, f"HTTP status (tenantId={_GHOST_TENANT!r})", resp):
+            names_it = "not exist" in resp.text.lower() or _GHOST_TENANT in resp.text
+            s.check("message", "says the tenant is unknown", resp.text[:120], ok=names_it)
 
     async with async_step(
         "[4/7] DTO: the platform tenant and a too-short reason are refused", soft=gaps
-    ):
+    ) as s:
+        # @NotEquals(PLATFORM_TENANT_ID): BlazeUp itself must never be a partner's client.
         resp = await sa_deals_client.link_tenant(
             won_id, _body(tenantId=_PLATFORM_TENANT), expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(
-                f"tenantId={_PLATFORM_TENANT!r} answered {resp.status_code}, expected 400. The "
-                "DTO carries @NotEquals(PLATFORM_TENANT_ID): linking the platform's own tenant "
-                "to a partner deal would attribute BlazeUp itself as a partner's client"
-            )
-        else:
-            logger.info("CHECK platform tenantId → 400 → OK")
+        s.check(f"HTTP status (tenantId={_PLATFORM_TENANT!r})", 400, resp.status_code)
 
+        # The DTO requires 10-500 chars so a remediation always carries an auditable why.
         resp = await sa_deals_client.link_tenant(
             won_id, _body(reason="too short"), expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(
-                f"a 9-character reason answered {resp.status_code}, expected 400 — the DTO "
-                "requires 10-500 chars so a remediation always carries an auditable why"
-            )
-        else:
-            logger.info("CHECK reason below the minimum length → 400 → OK")
+        s.check("HTTP status (9-char reason)", 400, resp.status_code)
 
-    async with async_step("[5/7] Guard 6: goLiveAt must sit between closedAt and now", soft=gaps):
+    async with async_step(
+        "[5/7] Guard 6: goLiveAt must sit between closedAt and now", soft=gaps
+    ) as s:
+        # goLiveAt is the commission-eligibility anchor: out of bounds moves when earning starts.
         for label, value in (
             ("in the future", "2099-01-01T00:00:00.000Z"),
             ("before closedAt", "2020-01-01T00:00:00.000Z"),
@@ -172,36 +161,17 @@ async def test_partner_api_deal_registration_pipeline_037(
             resp = await sa_deals_client.link_tenant(
                 won_id, _body(goLiveAt=value), expected_status=None
             )
-            if resp.status_code != 400:
-                gaps.append(
-                    f"goLiveAt {label} ({value}) answered {resp.status_code}, expected 400. "
-                    "goLiveAt is the commission-eligibility anchor, so an out-of-bounds value "
-                    "moves when the partner starts earning"
-                )
-            else:
-                logger.info("CHECK goLiveAt {} → 400 → OK", label)
+            s.check(f"HTTP status (goLiveAt {label})", 400, resp.status_code)
 
-    async with async_step("[6/7] A deal id that is not a deal", soft=gaps):
+    async with async_step("[6/7] A deal id that is not a deal", soft=gaps) as s:
         for label, deal_id in (("ghost", _GHOST_DEAL), ("malformed", "not-an-id")):
             resp = await sa_deals_client.link_tenant(deal_id, _body(), expected_status=None)
-            if resp.status_code < 400:
-                gaps.append(f"a {label} deal id answered {resp.status_code}, expected 4xx")
-            elif resp.status_code >= 500:
-                gaps.append(f"a {label} deal id crashed the service ({resp.status_code})")
-            else:
-                logger.info("CHECK {} deal id → {} → OK", label, resp.status_code)
+            _refused(s, f"HTTP status ({label} deal id)", resp)
 
-    async with async_step("[7/7] Nothing was linked by any of the refused calls", soft=gaps):
+    async with async_step("[7/7] Nothing was linked by any of the refused calls", soft=gaps) as s:
         deal = (await sa_deals_client.get_deal(won_id)).data
-        assert not deal.get("wonTenantId"), (
-            f"the deal carries wonTenantId={deal.get('wonTenantId')!r} after only refused link "
-            "attempts — one of them wrote despite answering an error"
-        )
-        assert deal.get("provisioningState") == "awaited", (
-            f"provisioningState moved to {deal.get('provisioningState')!r}; a refused link must "
-            "leave the deal exactly as it found it"
-        )
-        logger.info("CHECK deal untouched — no wonTenantId, still `awaited` → OK")
+        after = (deal.get("wonTenantId"), deal.get("provisioningState"))
+        s.check("(wonTenantId, provisioningState)", before, after)
 
     assert not gaps, "Gaps on POST /v1/sa/deals/:id/link-tenant:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every link-tenant guard refuses correctly and writes nothing")

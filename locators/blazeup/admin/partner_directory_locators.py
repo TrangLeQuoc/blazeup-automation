@@ -17,8 +17,11 @@ class PartnerDirectoryLocators:
     # The 4 summary stat cards (each shows a count).
     SUMMARY_CARDS = ("Total Partners", "Active", "Pending Approval", "Premier Tier")
 
-    # Filter controls (rendered as <button> dropdowns) + the primary action.
+    # Filter groups + the primary action. Since 2026-11-03 they are "Quick Filter" groups
+    # inside the popover of the single "Filter" button, no longer buttons of their own.
     FILTERS = ("Status", "Tier")
+    FILTER_BUTTON_RE = r"^\s*(?:\d+\s+)?Filter\s*$"  # "1 Filter" with the default Status
+    FILTER_POPOVER = "[data-radix-popper-content-wrapper]"
     ONBOARD_ACTION = "Onboard Partner"
 
     # Partner table column headers (<th>), in render order.

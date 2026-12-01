@@ -26,7 +26,7 @@ Every test is located by 3 axes, mapping directly onto the directory structure:
 tests/<domain>/
   api/<module>/   # group by RESOURCE/feature → api/partner/test_sa_deals.py, test_sa_partners.py
   ui/<module>/    # group by PAGE            → ui/dashboard/test_dashboard.py · ui/shell/test_page_loads.py
-  e2e/            # RESERVED — does not exist yet, see the note below
+  e2e/<module>/   # cross-actor journeys → e2e/partner/test_referral_api.py / _ui.py
 ```
 
 - **API grouped by feature/resource**, NOT by page (1 API serves many pages).
@@ -36,15 +36,29 @@ tests/<domain>/
   keeps modules separate as the suite grows; API clients mirror it under
   `api_clients/<domain>/<module>/`. (`sync_registry` scans recursively, so the subfolder
   never affects TC IDs.)
-- **`e2e/` does not exist yet** — nothing lives there, and a multi-step TC does **not**
-  need it. A test with several steps stays with its own feature/page as long as it is one
+- **`e2e/` is for cross-actor journeys only** — a multi-step TC does **not** need it. A test with several steps stays with its own feature/page as long as it is one
   function that sets itself up and cleans up after itself (the `async_step` pattern, §3).
   That is how `PARTNER_UI_SA_PARTNER_MODULE_014` (onboard → approve → add member → verify)
   correctly lives in `ui/partner_sa/`.
   Create `e2e/` only for a journey with **no single owning feature** — one that crosses
   actors and modules (e.g. partner self-registers on the portal → SA approves on stgsa →
   deal is won → commission is computed), so filing it under any one page or resource
-  would be arbitrary. No such TC exists today.
+  would be arbitrary. It holds the partner journeys, one feature per partner type (split
+  2026-11-06): `E2E_REFERRAL` (onboarding + deal → paid commission, TC 2061701-02 /
+  12060701-02) and `E2E_RESELLER` (TC 2061901 / 12061101), each as an API and a UI twin.
+- **Rules for an `e2e/` TC** (on top of the 9 rules below):
+  - Function name `test_<module>_<api|ui>_e2e_<feature>_NNN`; the section (e.g.
+    `E2E_REFERRAL`) is declared under BOTH `api:` and `ui:` in `config.yaml`.
+  - Mark it `@pytest.mark.e2e`. The runner never pulls an `e2e` TC into a bulk selection
+    (all / `--module` / `--type` / another `--marker` / smoke / regression); it runs only
+    with `--execute <id>` or `--marker e2e`. A journey creates real records (a won deal
+    provisions a real tenant), so it must never ride along with the regression suite.
+  - It may keep what it created (the point is to inspect it on the UI) — but log every id
+    it keeps (`KEPT on staging: …`), and undo a journey that stopped half-way (reject /
+    lose the deal) so the shared account never holds a half-finished record.
+  - Fixed, human-readable journey data lives in `config/blazeup/config.yaml` → `e2e:`
+    (committed — no personal email/phone); people come from `.env`. Each run appends one
+    token to every unique field (`utils/e2e_data.py`).
 
 ---
 
@@ -55,7 +69,7 @@ tests/<domain>/
 | **Atomic contract** | Check 1 endpoint / 1 behavior | Independent, self setup+cleanup, can run in parallel | `api/`, `ui/` |
 | **Negative / validation** | Wrong input → correctly rejected | Like atomic, but asserts errors (400/403/409…) | next to atomic, same feature |
 | **Multi-step (same feature)** | A flow inside one feature | One function, `async_step` per step, self setup+cleanup | with its feature: `api/`, `ui/` |
-| **Cross-feature journey** | Spans actors/modules, no single owner | Same rules, just nowhere natural to file it | `e2e/` — **none yet** |
+| **Cross-feature journey** | Spans actors/modules, no single owner | Same rules + marker `e2e` (run on request only) | `e2e/<module>/` |
 
 **Decision rule:**
 

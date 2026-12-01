@@ -73,7 +73,7 @@ def test_reconcile_covers_untracked_group_member(monkeypatch, tmp_path):
     monkeypatch.setattr(
         bt,
         "load_tracker",
-        lambda p: {12060201: bt.BugRow(12060201, "BUG-UI-009", "Open", _Group.evidence)},
+        lambda p: {12060201: [bt.BugRow(12060201, "BUG-UI-009", "Open", _Group.evidence)]},
     )
     monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-UI-009"])
     res = bt.reconcile(
@@ -168,9 +168,14 @@ def test_reconcile_open_bug_signature_changed_is_flagged(monkeypatch, tmp_path):
         bt,
         "load_tracker",
         lambda p: {
-            2061510: bt.BugRow(
-                2061510, "BUG-API-027", "Open", "limit=0 answered 200 with 10 rows instead of 400"
-            )
+            2061510: [
+                bt.BugRow(
+                    2061510,
+                    "BUG-API-027",
+                    "Open",
+                    "limit=0 answered 200 with 10 rows instead of 400",
+                )
+            ]
         },
     )
     monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-027"])
@@ -202,7 +207,7 @@ def test_reconcile_long_json_evidence_is_not_a_false_signature_change(monkeypatc
     )
     assert len(ev) > 300, "the evidence must exceed the old clip point for this to bite"
     monkeypatch.setattr(
-        bt, "load_tracker", lambda p: {2061602: bt.BugRow(2061602, "BUG-API-043", "Open", ev)}
+        bt, "load_tracker", lambda p: {2061602: [bt.BugRow(2061602, "BUG-API-043", "Open", ev)]}
     )
     monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-043"])
     res = bt.reconcile(
@@ -238,7 +243,7 @@ def test_reconcile_open_bug_same_signature_stays_known_open(monkeypatch, tmp_pat
     # and NOT flagged as changed.
     ev = "a malformed attribution id answered 404, expected 400"
     monkeypatch.setattr(
-        bt, "load_tracker", lambda p: {2061510: bt.BugRow(2061510, "BUG-API-027", "Open", ev)}
+        bt, "load_tracker", lambda p: {2061510: [bt.BugRow(2061510, "BUG-API-027", "Open", ev)]}
     )
     monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-027"])
     res = bt.reconcile(
@@ -293,8 +298,8 @@ def test_reconcile_judges_each_tc_by_its_own_evidence(monkeypatch, tmp_path):
         bt,
         "load_tracker",
         lambda p: {
-            2060218: bt.BugRow(2060218, "BUG-API-041", "Open", _MultiGroup.evidence),
-            2060234: bt.BugRow(2060234, "BUG-API-020", "Open", "missing companyWebsite → 201"),
+            2060218: [bt.BugRow(2060218, "BUG-API-041", "Open", _MultiGroup.evidence)],
+            2060234: [bt.BugRow(2060234, "BUG-API-020", "Open", "missing companyWebsite → 201")],
         },
     )
     monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-020", "BUG-API-041"])
@@ -409,11 +414,16 @@ def test_changed_names_the_bug_that_owns_the_new_cause(monkeypatch, tmp_path):
         bt,
         "load_tracker",
         lambda p: {
-            2060218: bt.BugRow(2060218, "BUG-API-041", "Open", _TwoBugGroup.evidence),
-            2060234: bt.BugRow(2060234, "BUG-API-020", "Open", "missing companyWebsite → 201"),
-            2061602: bt.BugRow(
-                2061602, "BUG-API-043", "Open", "FAIL | [1/4] Win -- billingCycle MONTHLY, ANNUAL"
-            ),
+            2060218: [bt.BugRow(2060218, "BUG-API-041", "Open", _TwoBugGroup.evidence)],
+            2060234: [bt.BugRow(2060234, "BUG-API-020", "Open", "missing companyWebsite → 201")],
+            2061602: [
+                bt.BugRow(
+                    2061602,
+                    "BUG-API-043",
+                    "Open",
+                    "FAIL | [1/4] Win -- billingCycle MONTHLY, ANNUAL",
+                )
+            ],
         },
     )
     monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-020", "BUG-API-041", "BUG-API-043"])
@@ -433,3 +443,326 @@ def test_word_free_assertions_are_told_apart_by_status_code():
     old = "FAIL | [1/2] Create -- AssertionError: Expected status (201,), got 400"
     assert not bt._same_cause(old, old.replace("got 400", "got 500"))
     assert bt._same_cause(old, old.replace("[1/2]", "[2/2]"))
+
+
+# ── one TC, several bugs ─────────────────────────────────────────────────────
+#
+# A test case legitimately carries more than one bug — one bug per distinct failure. The
+# tracker stored a single row per TC, so the LAST row in the sheet silently overwrote the
+# others: TC 2061602 held BUG-API-033, -043 and -050 open at once and triage only ever
+# mentioned -050. Four TCs were affected (2061602, 2060239, 2060808, 2061510).
+
+_THREE = {
+    2061602: [
+        bt.BugRow(
+            2061602, "BUG-API-033", "Open", "provisioningState stays awaited; wonTenantId null"
+        ),
+        bt.BugRow(2061602, "BUG-API-043", "Open", "intake.billingCycle must be MONTHLY, ANNUAL"),
+        bt.BugRow(
+            2061602, "BUG-API-050", "Open", "[PARTNER_NOT_ACTIVE] The partner does not exist"
+        ),
+    ]
+}
+
+
+class _OneTc:
+    category = "app_bug"
+
+    def __init__(self, evidence):
+        self.evidence = evidence
+        self.tcs = ["TC-2061602"]
+        self.evidence_by_tc = {"TC-2061602": evidence}
+
+
+def _reconcile_one(monkeypatch, tmp_path, evidence, tracker=None):
+    monkeypatch.setattr(bt, "load_tracker", lambda p: tracker if tracker is not None else _THREE)
+    monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-033", "BUG-API-043", "BUG-API-050"])
+    return bt.reconcile(
+        [_OneTc(evidence)], passed_tc_ids=set(), tracker_path=tmp_path / "t.xlsx", allow_write=False
+    )
+
+
+def test_load_tracker_keeps_every_bug_of_a_test_case(tmp_path):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = bt._SHEET
+    ws.append(["Bug ID", "Test Case ID", "Status", "Evidence / Assertion"])
+    for bug in ("BUG-API-033", "BUG-API-043", "BUG-API-050"):
+        ws.append([bug, 2061602, "Open", f"cause of {bug}"])
+    path = tmp_path / "t.xlsx"
+    wb.save(path)
+    rows = bt.load_tracker(path)[2061602]
+    assert [r.bug_id for r in rows] == ["BUG-API-033", "BUG-API-043", "BUG-API-050"]
+
+
+def test_the_failing_bug_is_the_one_whose_cause_matches(monkeypatch, tmp_path):
+    res = _reconcile_one(
+        monkeypatch, tmp_path, "FAIL | win -- 422 [PARTNER_NOT_ACTIVE] The partner does not exist"
+    )
+    assert [r.bug_id for r in res.known_open] == ["BUG-API-050"]
+    assert not res.changed and not res.new
+
+
+def test_an_earlier_bug_of_the_same_tc_is_reachable_again(monkeypatch, tmp_path):
+    # The whole point: -043's cause must be reportable even though -050 is the last row.
+    res = _reconcile_one(
+        monkeypatch, tmp_path, "FAIL | win -- intake.billingCycle must be MONTHLY, ANNUAL"
+    )
+    assert [r.bug_id for r in res.known_open] == ["BUG-API-043"]
+
+
+def test_a_cause_none_of_them_recorded_is_flagged_not_silently_matched(monkeypatch, tmp_path):
+    res = _reconcile_one(monkeypatch, tmp_path, "FAIL | win -- 500 upstream gateway exploded")
+    assert [c["bug_id"] for c in res.changed] == ["BUG-API-033"], (
+        "an unrecognised cause reports against a tracked bug as CHANGED, never a silent match"
+    )
+    assert not res.new, "it must not append a duplicate while the TC already has open bugs"
+
+
+def test_a_passing_tc_resolves_all_of_its_open_bugs(monkeypatch, tmp_path):
+    monkeypatch.setattr(bt, "load_tracker", lambda p: _THREE)
+    monkeypatch.setattr(bt, "all_bug_ids", lambda p: [])
+    res = bt.reconcile(
+        [], passed_tc_ids={2061602}, tracker_path=tmp_path / "t.xlsx", allow_write=False
+    )
+    assert sorted(r.bug_id for r in res.resolved) == [
+        "BUG-API-033",
+        "BUG-API-043",
+        "BUG-API-050",
+    ], "all three are no longer reproducing — reporting only one would leave two open forever"
+
+
+def test_the_best_matching_bug_wins_not_the_first_one(monkeypatch, tmp_path):
+    # Real pair, 2026-10-16: a PARTNER_NOT_ACTIVE failure matched BOTH BUG-API-043
+    # (billingCycle — same endpoint, same TC, overlapping wording) and BUG-API-050 (its own
+    # cause). Taking the first match named -043 and sent the reader to the wrong defect.
+    evidence = (
+        "FAIL | [1/4] Mark the approved deal as won -> status 'won' -- AssertionError: Expected "
+        'status (201,), got 422: {"statusCode":422,"message":"Tenant provisioning failed: '
+        '[PARTNER_NOT_ACTIVE] The partner does not exist or is not ACTIVE"}'
+    )
+    res = _reconcile_one(monkeypatch, tmp_path, evidence)
+    assert [r.bug_id for r in res.known_open] == ["BUG-API-050"]
+    assert bt._cause_score(_THREE[2061602][2].evidence, evidence) > bt._cause_score(
+        _THREE[2061602][1].evidence, evidence
+    ), "the TC's own cause must score above a neighbouring one"
+
+
+# ── one bug, several test cases ──────────────────────────────────────────────
+#
+# A defect often fails more TCs than the one its row is filed against; the extras are
+# named in the Notes ("ALSO FAILS: TC-…"). Without reading that, those TCs show up as
+# untracked: TC-2061405 failed for BUG-API-045's cause but triage never said so, because
+# matching on wording alone scored 0.33 — too close to the 0.04 noise floor to trust.
+
+
+def _tracker_with_notes(tmp_path, notes):
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = bt._SHEET
+    ws.append(["Bug ID", "Test Case ID", "Status", "Evidence / Assertion", "Notes"])
+    ws.append(
+        ["BUG-API-045", 2061009, "Open", "old password must be rejected (401), got 400", notes]
+    )
+    path = tmp_path / "t.xlsx"
+    wb.save(path)
+    return bt.load_tracker(path)
+
+
+def test_a_tc_named_in_the_notes_gets_the_bug(tmp_path):
+    t = _tracker_with_notes(tmp_path, "ALSO FAILS: TC-2061405 (PARTNER_API_PARTNER_TEAM_005).")
+    assert [(r.bug_id, r.primary) for r in t[2061009]] == [("BUG-API-045", True)]
+    assert [(r.bug_id, r.primary) for r in t[2061405]] == [("BUG-API-045", False)]
+
+
+def test_only_tcs_listed_after_also_fails_count():
+    # A TC named in prose is not a secondary owner of the bug (the old regex took every
+    # "TC-nnnnnnn" in the Notes, e.g. BUG-UI-014's "Same root cause also fails TC-12060407").
+    assert bt._also_fails(
+        "Not the same as TC-2060234 (separate cause). | ALSO FAILS: TC-2061405 (TEAM_005), "
+        "TC-2061406 and TC-2061407 — same defect, first seen on TC-2061510."
+    ) == {2061405, 2061406, 2061407}
+    assert bt._also_fails("Same root cause also fails TC-12060407 step [3/3].") == set()
+
+
+def test_notes_without_a_tc_reference_add_nothing(tmp_path):
+    t = _tracker_with_notes(tmp_path, "Minor: behaviour is correct, only the status code is not.")
+    assert list(t) == [2061009], "a year or an id-like number must not become a TC"
+
+
+def test_a_secondary_tc_reports_the_bug_as_known_open(tmp_path, monkeypatch):
+    t = _tracker_with_notes(tmp_path, "ALSO FAILS: TC-2061405.")
+    monkeypatch.setattr(bt, "load_tracker", lambda p: t)
+    monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-045"])
+
+    class _G:
+        category = "app_bug"
+        evidence = "FAIL | [4/8] The OLD password must stop working -- rejected with 400, not 401"
+
+        def __init__(self):
+            self.tcs = ["TC-2061405"]
+            self.evidence_by_tc = {"TC-2061405": self.evidence}
+
+    res = bt.reconcile(
+        [_G()], passed_tc_ids=set(), tracker_path=tmp_path / "x.xlsx", allow_write=False
+    )
+    assert [r.bug_id for r in res.known_open] == ["BUG-API-045"]
+    assert not res.new, "a TC covered by an existing bug must not open a duplicate"
+
+
+class _SecondaryFail:
+    """TC-2061405 (named in BUG-API-045's Notes) failing with *evidence*."""
+
+    category = "app_bug"
+
+    def __init__(self, evidence):
+        self.evidence = evidence
+        self.tcs = ["TC-2061405"]
+        self.evidence_by_tc = {"TC-2061405": evidence}
+
+
+def _reconcile_secondary(tmp_path, monkeypatch, notes, evidence):
+    t = _tracker_with_notes(tmp_path, notes)
+    monkeypatch.setattr(bt, "load_tracker", lambda p: t)
+    monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-045"])
+    return bt.reconcile(
+        [_SecondaryFail(evidence)],
+        passed_tc_ids=set(),
+        tracker_path=tmp_path / "x.xlsx",
+        allow_write=False,
+    )
+
+
+def test_a_secondary_tc_is_compared_with_its_own_also_fails_note(tmp_path):
+    # The extra TC's recorded cause is ITS segment of the Notes, not the bug's Evidence
+    # (that is TC-2061009's assertion).
+    t = _tracker_with_notes(
+        tmp_path,
+        "ALSO FAILS: TC-2061405 (TEAM_005 step [4/8]) -- B's relationship: expected active, "
+        "got None | Owner: BE.",
+    )
+    (row,) = t[2061405]
+    assert row.evidence == "(TEAM_005 step [4/8]) -- B's relationship: expected active, got None"
+
+
+def test_a_secondary_tc_failing_as_its_note_records_is_known_open(tmp_path, monkeypatch):
+    res = _reconcile_secondary(
+        tmp_path,
+        monkeypatch,
+        "ALSO FAILS: TC-2061405 (TEAM_005) -- A's relationship: expected ended, got None",
+        "FAIL | [5/5] relationships -- A's relationship: expected ended, got None",
+    )
+    assert [r.bug_id for r in res.known_open] == ["BUG-API-045"]
+    assert not res.changed and not res.new
+
+
+def test_a_secondary_tc_failing_differently_is_flagged_not_known_open(tmp_path, monkeypatch):
+    # Before 2026-11-26 every failure of a TC reached through ALSO FAILS was KNOWN OPEN, so a
+    # new defect on it stayed hidden for as long as the bug was open.
+    res = _reconcile_secondary(
+        tmp_path,
+        monkeypatch,
+        "ALSO FAILS: TC-2061405 (TEAM_005) -- A's relationship: expected ended, got None",
+        "FAIL | [2/5] invite -- Expected status (201,), got 500 Internal server error",
+    )
+    assert not res.known_open
+    assert [(c["bug_id"], c["tc_id"], c["via_also_fails"]) for c in res.changed] == [
+        ("BUG-API-045", 2061405, True)
+    ]
+    assert "via ALSO FAILS" in bt.render(res)
+
+
+def test_a_passing_secondary_tc_does_not_resolve_the_bug(tmp_path, monkeypatch):
+    # The bug lives on TC-2061009; TC-2061405 passing says nothing about whether it is fixed.
+    t = _tracker_with_notes(tmp_path, "ALSO FAILS: TC-2061405.")
+    monkeypatch.setattr(bt, "load_tracker", lambda p: t)
+    monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-045"])
+    res = bt.reconcile(
+        [], passed_tc_ids={2061405}, tracker_path=tmp_path / "x.xlsx", allow_write=False
+    )
+    assert not res.resolved, "only the TC the bug is filed against may resolve it"
+    res2 = bt.reconcile(
+        [], passed_tc_ids={2061009}, tracker_path=tmp_path / "x.xlsx", allow_write=False
+    )
+    assert [r.bug_id for r in res2.resolved] == ["BUG-API-045"]
+
+
+def test_a_closed_bug_stops_covering_the_tcs_in_its_notes(tmp_path):
+    # BUG-UI-013 was closed as not-a-bug on 2026-10-15 but its Notes still name 12060513/515.
+    # Keeping the coverage would report a closed bug as KNOWN OPEN for those TCs forever.
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = bt._SHEET
+    ws.append(["Bug ID", "Test Case ID", "Status", "Evidence / Assertion", "Notes"])
+    ws.append(
+        ["BUG-UI-013", 12060514, "CLOSE", "timeout on Partner actions", "ALSO FAILS: TC-12060515."]
+    )
+    path = tmp_path / "t.xlsx"
+    wb.save(path)
+    t = bt.load_tracker(path)
+    assert 12060514 in t
+    assert 12060515 not in t, "a closed bug must not keep covering the extra TCs in its Notes"
+
+
+# ── an unmatched cause is never pinned on a co-grouped bug ───────────────────
+#
+# Signature groups are built on a NORMALISED signature, so one group can hold unrelated
+# failures. On 2026-10-16 the win group held a dotted-tenantDomain 400 (TC-2060237) and a
+# plan 404 (TC-2060909) beside the billingCycle bug, and both were reported under it —
+# first as BUG-API-043, later as BUG-API-033. Neither was true; it was "the group's first
+# open bug", a guess.
+
+
+class _MixedGroup:
+    """One signature group, three TCs, three genuinely different causes."""
+
+    category = "app_bug"
+    evidence = "FAIL | win -- billingCycle must be one of MONTHLY, ANNUAL"
+
+    def __init__(self):
+        self.tcs = ["TC-2061602", "TC-2060237", "TC-2060909"]
+        self.evidence_by_tc = {
+            "TC-2061602": self.evidence,
+            "TC-2060237": "FAIL | setup -- The tenant domain 'qa-auto-link.example.com' is not valid",
+            "TC-2060909": "FAIL | [5/7] detail route -- plan 'full-modules' not found, 404",
+        }
+
+
+def _mixed(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        bt,
+        "load_tracker",
+        lambda p: {2061602: [bt.BugRow(2061602, "BUG-API-043", "Open", _MixedGroup.evidence)]},
+    )
+    monkeypatch.setattr(bt, "all_bug_ids", lambda p: ["BUG-API-043"])
+    return bt.reconcile(
+        [_MixedGroup()], passed_tc_ids=set(), tracker_path=tmp_path / "t.xlsx", allow_write=False
+    )
+
+
+def test_only_the_tc_whose_cause_matches_is_reported_under_the_bug(monkeypatch, tmp_path):
+    res = _mixed(monkeypatch, tmp_path)
+    assert [(r.bug_id, r.tc_id) for r in res.known_open] == [("BUG-API-043", 2061602)]
+
+
+def test_a_co_grouped_tc_with_another_cause_is_not_pinned_on_that_bug(monkeypatch, tmp_path):
+    res = _mixed(monkeypatch, tmp_path)
+    reported = {e["Test Case ID"] for e in res.new}
+    assert reported == {2060237, 2060909}, "each unmatched cause is a finding of its own"
+    assert all("BUG-API-043" not in str(r.bug_id) for r in res.known_open if r.tc_id != 2061602)
+
+
+def test_an_unmatched_finding_names_the_bugs_it_was_grouped_with(monkeypatch, tmp_path):
+    res = _mixed(monkeypatch, tmp_path)
+    entry = next(e for e in res.new if e["Test Case ID"] == 2060237)
+    assert entry["_group_bugs"] == ["BUG-API-043"], (
+        "the reader must see which bug the TC was grouped with before judging it separate"
+    )
+    assert "grouped with BUG-API-043" in bt.render(res)
+    assert not [k for k in entry if k.startswith("_") and k in ("Notes", "Status")]

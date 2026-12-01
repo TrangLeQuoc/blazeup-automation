@@ -47,7 +47,7 @@ def _data(resp):
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_009(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_009(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_009: partner reads the billing plan catalogue - published only.
 
     GET /portal/plans and GET /portal/plans/{planId}. Asserts the envelope, that EVERY row is a
@@ -58,102 +58,123 @@ async def test_partner_api_partner_portal_009(sa_partners_client, settings, crea
     Precondition: an ACTIVE partner with a portal session. The catalogue must hold at least one
     plan — automation cannot publish one, so an empty catalogue fails the precondition loudly.
     """
-    async with async_step("[1/7] Setup: mint an active partner + portal session"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/7] Setup: the fixed Referral partner's portal session"):
+        portal, partner_id, _uid = referral_portal
         logger.info("SETUP: partner={}", partner_id)
 
-    async with async_step("[2/7] GET the catalogue → a valid, non-empty list"):
+    async with async_step("[2/7] GET the catalogue → a valid, non-empty list") as s:
         plans = _data(await portal.list_plans())
-        assert isinstance(plans, list), f"`data` must be a list, got {type(plans).__name__}"
-        assert plans, (
-            "the plan catalogue is empty — the deal-registration form would have nothing to "
-            "offer. Automation cannot publish a plan, so this is an environment precondition"
-        )
-        logger.info("CHECK catalogue reachable → OK ({} plan(s))", len(plans))
+        s.check("data", "<list>", type(plans).__name__, ok=isinstance(plans, list))
+        s.check("plans", ">= 1", len(plans or []), ok=bool(plans))
+        # Automation cannot publish a plan: an empty catalogue is an environment precondition.
+        assert isinstance(plans, list) and plans, "precondition: the catalogue holds a plan"
 
-    async with async_step("[3/7] Every plan is PUBLISHED and a standard edition"):
+    async with async_step("[3/7] Every plan is PUBLISHED and a standard edition") as s:
+        # An edition outside the set means the custom/bespoke filter regressed.
+        bad: list[str] = []
         for plan in plans:
-            missing = [f for f in _REQUIRED_FIELDS if f not in plan]
-            assert not missing, f"plan row is missing {missing}: {sorted(plan)}"
-            assert plan["status"] == _PUBLISHED, (
-                f"plan {plan.get('planId')!r} has status {plan['status']!r} — an unpublished "
-                "plan must never reach the partner-facing picker"
-            )
-            assert plan["edition"] in _EDITIONS, (
-                f"plan {plan.get('planId')!r} has edition {plan['edition']!r}, outside "
-                f"{_EDITIONS}. Custom/bespoke editions are excluded by the service — this row "
-                "means that filter regressed and a partner can see a bespoke plan"
-            )
-            leaked = sorted(k for k in plan if any(s.lower() in k.lower() for s in _SENSITIVE))
-            assert not leaked, f"credential material on a plan row: {leaked}"
-        logger.info(
-            "CHECK all published, editions ⊆ {} → OK", sorted({p["edition"] for p in plans})
+            problems = []
+            if missing := [f for f in _REQUIRED_FIELDS if f not in plan]:
+                problems.append(f"missing {missing}")
+            if plan.get("status") != _PUBLISHED:
+                problems.append(f"status={plan.get('status')!r}")
+            if plan.get("edition") not in _EDITIONS:
+                problems.append(f"edition={plan.get('edition')!r}")
+            if leaked := sorted(k for k in plan if any(w.lower() in k.lower() for w in _SENSITIVE)):
+                problems.append(f"sensitive keys {leaked}")
+            if problems:
+                bad.append(f"{plan.get('planId')}: {', '.join(problems)}")
+        s.check(
+            f"{len(plans)} plan(s)",
+            f"<fields present, status={_PUBLISHED}, edition in {_EDITIONS}, no sensitive key>",
+            bad or "<all ok>",
+            ok=not bad,
         )
 
-    async with async_step("[4/7] Plan keys are unique — the picker cannot show a duplicate"):
+    async with async_step("[4/7] Plan keys are unique — the picker cannot show a duplicate") as s:
         ids = [str(p["_id"]) for p in plans]
         slugs = [p["planId"] for p in plans]
-        assert len(set(ids)) == len(ids), f"duplicate `_id` in the catalogue: {ids}"
-        assert len(set(slugs)) == len(slugs), f"duplicate `planId` slug: {slugs}"
-        logger.info("CHECK ids and slugs unique → OK")
+        s.check(
+            "_id",
+            "<unique>",
+            f"{len(ids)} rows / {len(set(ids))} distinct",
+            ok=len(set(ids)) == len(ids),
+        )
+        s.check(
+            "planId",
+            "<unique>",
+            f"{len(slugs)} rows / {len(set(slugs))} distinct",
+            ok=len(set(slugs)) == len(slugs),
+        )
 
-    async with async_step("[5/7] The detail route returns the plan that was asked for"):
+    async with async_step("[5/7] The detail route returns the plan that was asked for") as s:
         wanted = plans[0]
         # Keyed by the `planId` SLUG — the route is `plans/:planId` and its @ApiParam documents
         # a kebab-case slug. The BE used to query { _id: planId } so only `_id` worked
         # (BUG-API-029); it now resolves the slug and answers 404 for `_id` (2026-10-14).
         got = _data(await portal.get_plan(str(wanted["planId"])))
-        assert str(got.get("_id")) == str(wanted["_id"]), (
-            f"asked for plan {wanted['_id']} and received {got.get('_id')}"
+        s.check("_id", str(wanted["_id"]), str(got.get("_id")))
+        s.check_echo(
+            wanted,
+            got,
+            ("planId", "displayName", "edition", "billingCycle", "currency"),
+            label="detail fields vs list row",
         )
-        for field in ("planId", "displayName", "edition", "billingCycle", "currency"):
-            assert got.get(field) == wanted.get(field), (
-                f"the detail route reports {field}={got.get(field)!r} but the list said "
-                f"{wanted.get(field)!r} for the same plan"
-            )
-        assert got["status"] == _PUBLISHED, "the detail route returned an unpublished plan"
-        logger.info("CHECK detail matches the list row → OK ({})", wanted.get("planId"))
+        s.check("status", _PUBLISHED, got.get("status"))
 
-    async with async_step("[6/7] The country lookup is complete and well-formed"):
+    async with async_step("[6/7] The country lookup is complete and well-formed") as s:
         countries = _data(await portal.list_countries())
-        assert isinstance(countries, list), f"`data` must be a list, got {type(countries).__name__}"
-        assert len(countries) >= _MIN_COUNTRIES, (
-            f"the country picker offers only {len(countries)} entries. There are ~250 ISO "
-            f"3166-1 countries; a list this short means the lookup is truncated and partners "
-            "cannot register a deal for the missing markets"
+        s.check("data", "<list>", type(countries).__name__, ok=isinstance(countries, list))
+        assert isinstance(countries, list), "`data` must be a list"  # measured below
+        # ~250 ISO 3166-1 countries; fewer means partners cannot register for missing markets.
+        s.check(
+            "countries", f">= {_MIN_COUNTRIES}", len(countries), ok=len(countries) >= _MIN_COUNTRIES
         )
+        bad = []
         for row in countries:
-            missing = [f for f in _COUNTRY_FIELDS if not row.get(f)]
-            assert not missing, f"country row is missing/blank {missing}: {row}"
-            assert len(row["alpha2Code"]) == 2, f"alpha2Code is not 2 chars: {row}"
-            assert len(row["alpha3Code"]) == 3, f"alpha3Code is not 3 chars: {row}"
-            assert row["_id"] == row["alpha2Code"], (
-                f"`_id` ({row['_id']}) is not the alpha-2 code ({row['alpha2Code']}) — the "
-                "picker uses _id as the value it submits, so the two must agree"
-            )
-        codes = [r["alpha2Code"] for r in countries]
-        assert len(set(codes)) == len(codes), "duplicate alpha2Code in the country list"
-        logger.info("CHECK {} countries, codes unique and well-formed → OK", len(countries))
+            if missing := [f for f in _COUNTRY_FIELDS if not row.get(f)]:
+                bad.append(f"{row.get('_id')}: blank {missing}")
+            elif len(row["alpha2Code"]) != 2 or len(row["alpha3Code"]) != 3:
+                bad.append(f"{row['_id']}: codes {row['alpha2Code']!r}/{row['alpha3Code']!r}")
+            elif row["_id"] != row["alpha2Code"]:
+                # The picker submits _id, so it must equal the alpha-2 code.
+                bad.append(f"_id {row['_id']!r} != alpha2Code {row['alpha2Code']!r}")
+        s.check(
+            "country rows",
+            "<fields set, alpha2/alpha3 lengths, _id == alpha2>",
+            bad or "<all ok>",
+            ok=not bad,
+        )
+        codes = [r.get("alpha2Code") for r in countries]
+        s.check(
+            "alpha2Code",
+            "<unique>",
+            f"{len(codes)} rows / {len(set(codes))} distinct",
+            ok=len(set(codes)) == len(codes),
+        )
 
-    async with async_step("[7/7] The country `search` narrows without being case-sensitive"):
+    async with async_step("[7/7] The country `search` narrows without being case-sensitive") as s:
         for term in ("viet", "VIET", "Viet"):
             hits = _data(await portal.list_countries(params={"search": term}))
-            assert hits, f"search={term!r} matched nothing, but 'Viet Nam' is in the list"
-            assert all(term.lower() in r["name"].lower() for r in hits), (
-                f"search={term!r} returned {[r['name'] for r in hits]} — a row whose name does "
-                "not contain the term means the filter was ignored"
+            names = [r["name"] for r in hits]
+            ok = (
+                bool(hits)
+                and all(term.lower() in n.lower() for n in names)
+                and len(hits) < len(countries)
             )
-            assert len(hits) < len(countries), f"search={term!r} did not narrow the list at all"
-        logger.info("CHECK country search narrows, case-insensitive → OK")
+            s.check(
+                f"search={term!r}",
+                f"1..{len(countries) - 1} rows, all containing the term",
+                names,
+                ok=ok,
+            )
 
     logger.info("RESULT: wizard lookups verified — plans published-only, countries complete")
 
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_partner_portal_010(sa_partners_client, settings, created_resources):
+async def test_partner_api_partner_portal_010(referral_portal):
     """PARTNER_API_PARTNER_PORTAL_010: plan catalogue invalid key - correct rejection.
 
     Negative counterpart of _009. A key that does not exist must be refused with a 4xx that
@@ -168,9 +189,7 @@ async def test_partner_api_partner_portal_010(sa_partners_client, settings, crea
     All cases run and failures are collected.
     """
     async with async_step("[1/5] Setup: portal session + one plan to borrow keys from"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+        portal, partner_id, _uid = referral_portal
         plans = _data(await portal.list_plans())
         assert plans, "precondition: the catalogue must hold at least one plan"
         sample = plans[0]
@@ -183,64 +202,52 @@ async def test_partner_api_partner_portal_010(sa_partners_client, settings, crea
 
     gaps: list[str] = []
 
-    async with async_step("[2/5] The documented `planId` slug must resolve the plan", soft=gaps):
+    async with async_step(
+        "[2/5] The documented `planId` slug must resolve the plan", soft=gaps
+    ) as s:
+        # The route is `plans/:planId` and its @ApiParam documents a kebab-case slug; a client
+        # written from the OpenAPI spec fails if the slug is refused (BUG-API-029, closed).
         slug = sample.get("planId")
         resp = await portal.get_plan(str(slug), expected_status=None)
-        if resp.status_code == 200:
-            logger.info("CHECK planId slug resolves → 200 → OK")
-        else:
-            gaps.append(
-                f"GET /portal/plans/{slug!r} answered {resp.status_code} ({resp.text[:120]}), but "
-                f"that value is the `planId` of a plan the catalogue just returned. The route is "
-                "declared `plans/:planId` and its @ApiParam documents a kebab-case slug "
-                "('e.g. pro-annual'), yet the service queries { _id: planId } — so the parameter "
-                "named planId is the only thing it will NOT accept. A client written from the "
-                "OpenAPI spec always fails here. BUG-API-029, confirm with BE which side is wrong"
-            )
+        s.check(f"HTTP status (GET /portal/plans/{slug})", 200, resp.status_code)
 
     async with async_step(
         "[3/5] A well-formed key that matches nothing → 404 naming it", soft=gaps
-    ):
+    ) as s:
         resp = await portal.get_plan(_GHOST, expected_status=None)
-        if resp.status_code == 200:
-            gaps.append(f"a ghost plan key answered 200 with a plan: {resp.text[:160]}")
-        elif resp.status_code >= 500:
-            gaps.append(f"a ghost plan key crashed the service ({resp.status_code})")
-        elif _GHOST not in resp.text:
-            gaps.append(f"the {resp.status_code} for a ghost plan key does not name the key")
-        else:
-            logger.info("CHECK ghost plan key → {} naming it → OK", resp.status_code)
+        s.check(
+            "HTTP status (ghost key)",
+            "4xx (not 200, not 5xx)",
+            resp.status_code,
+            ok=resp.status_code != 200 and resp.status_code < 500,
+        )
+        if resp.status_code != 200 and resp.status_code < 500:
+            s.check("message", f"names {_GHOST}", resp.text[:120], ok=_GHOST in resp.text)
 
-    async with async_step("[4/5] A key that is not an id at all → 400, and never a 5xx", soft=gaps):
+    async with async_step(
+        "[4/5] A key that is not an id at all → 400, and never a 5xx", soft=gaps
+    ) as s:
         # No path-traversal case here: `plans/../plans` is normalised to `plans` before the
         # request is even sent, so it would assert URL resolution rather than this endpoint.
         for bad in ("not-a-plan", "%20", "null"):
             resp = await portal.get_plan(bad, expected_status=None)
-            if resp.status_code == 200:
-                gaps.append(f"plan key {bad!r} answered 200: {resp.text[:140]}")
-            elif resp.status_code >= 500:
-                gaps.append(f"plan key {bad!r} crashed the service ({resp.status_code})")
-            else:
-                logger.info("CHECK plan key {!r} → {} → OK", bad, resp.status_code)
+            s.check(
+                f"HTTP status (key={bad!r})",
+                "4xx (not 200, not 5xx)",
+                resp.status_code,
+                ok=resp.status_code != 200 and resp.status_code < 500,
+            )
 
     async with async_step(
         "[5/5] A country search that matches nothing → 200 empty, not an error", soft=gaps
-    ):
+    ) as s:
         resp = await portal.list_countries(
             params={"search": "QA-AUTO no such country"}, expected_status=None
         )
-        if resp.status_code != 200:
-            gaps.append(
-                f"an unmatched country search answered {resp.status_code}; no match is an empty "
-                "result, not an error — the picker would show a failure instead of 'no results'"
-            )
-        elif rows := _data(resp):
-            gaps.append(
-                f"an unmatched country search returned {len(rows)} row(s) "
-                f"({[r.get('name') for r in rows[:3]]}) — the search term was ignored"
-            )
-        else:
-            logger.info("CHECK unmatched country search → 200 empty → OK")
+        s.check("HTTP status (unmatched search)", 200, resp.status_code)
+        if resp.status_code == 200:
+            rows = _data(resp)
+            s.check("rows", 0, [r.get("name") for r in rows[:3]] if rows else 0, ok=not rows)
 
     assert not gaps, "Gaps on the wizard lookups:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every invalid key refused; unmatched search is empty, not an error")

@@ -3,6 +3,8 @@
 PARTNER_UI_SA_PARTNER_MODULE_015 — from the SA Partner Detail page, an active
 partner is suspended via Partner actions → Deactivate. Expected: the partner
 transitions out of Active (Suspended/Inactive) and portal access is revoked.
+PARTNER_UI_SA_PARTNER_MODULE_016 — a suspended partner is reactivated via Partner
+actions → Reactivate and is Active again.
 
 The "Deactivate Partner" dialog now has a required 'reason' textarea (FE fix for
 BUG-UI-008, verified 2026-09-30); the page object fills it before confirming.
@@ -55,16 +57,13 @@ async def test_partner_ui_sa_partner_module_015(sa_partners_client, make_page, c
         banner = await detail.deactivate_partner()
         logger.info("Deactivate result banner: {}", banner[:200])
 
-    async with async_step("[2/2] The partner is suspended and no error is shown"):
+    async with async_step("[2/2] The partner is suspended and no error is shown") as s:
+        # A marker in the banner means the BE rejected the deactivate (e.g. missing reason,
+        # BUG-UI-008). confirm with BE.
         error = next((m for m in _BE_ERROR_MARKERS if m in banner), None)
-        assert error is None, (
-            "Deactivate failed — the BE rejected the request: "
-            f"'{banner[: banner.find('Overview') if 'Overview' in banner else 200].strip()}'. "
-            "The 'Deactivate Partner' confirm dialog collects no 'reason', but the "
-            "deactivate API requires a non-empty reason string (reason should not be "
-            "empty / must be a string / must be <= 2000 chars). No SA can suspend a "
-            "partner via the UI. confirm with BE"
-        )
+        excerpt = banner[: banner.find("Overview") if "Overview" in banner else 200].strip()
+        s.check("error banner", "<none>", excerpt if error else "<none>", ok=error is None)
+        assert error is None, "Deactivate must not be rejected"  # nothing to read past this
         # Read the status BADGE, not the page text. The previous check was
         #   "Active" not in banner or "Suspended" in banner or "Inactive" in banner
         # — three OR'd substring scans of all of <main>, so almost any page satisfied
@@ -72,18 +71,70 @@ async def test_partner_ui_sa_partner_module_015(sa_partners_client, make_page, c
         # 2026-08-10, so that third branch could not ever have been the reason it passed.)
         suspended = ("Suspended", "Inactive")
         status = await detail.wait_status(suspended)
+        s.check("status badge", " | ".join(suspended), status, ok=status in suspended)
         if status not in suspended:
-            # Tell a stale badge (FE doesn't refetch) apart from a real no-op (BE didn't suspend).
+            # Tell a stale badge (FE doesn't refetch → suspended after reload, confirm with FE)
+            # apart from a real no-op (still not suspended after reload, confirm with BE).
             await detail.page.reload()
             await detail.wait_detail_ready()
             after_reload = await detail.status()
-            assert after_reload not in suspended, (
-                f"the partner IS suspended (badge reads {after_reload!r} after reload), but the "
-                f"detail page kept showing {status!r} after Deactivate — the status badge is not "
-                f"refreshed after the action. confirm with FE"
+            s.check(
+                "status badge (after reload)",
+                " | ".join(suspended),
+                after_reload,
+                ok=after_reload in suspended,
             )
-        assert status in suspended, (
-            f"the partner should no longer be Active after Deactivate — status badge "
-            f"still reads {status!r} (also after reload). confirm with BE"
+
+    logger.info("RESULT: partner suspended via UI (status={})", status)
+
+
+@pytest.mark.ui
+@pytest.mark.regression
+async def test_partner_ui_sa_partner_module_016(sa_partners_client, make_page, created_resources):
+    """PARTNER_UI_SA_PARTNER_MODULE_016: reactivate a suspended partner.
+
+    The Suspended precondition is produced through the API (approve, then deactivate with a
+    reason) — suspending through the UI is _015's subject, not this TC's. The partner is then
+    reactivated from its SA detail page (Partner actions → Reactivate) and must be Active
+    again, on the badge and in the API.
+    """
+    detail = make_page(PartnerDetailPage)
+    company = "QA-AUTO Reactivate " + unique_email().split("@")[0].split("+")[1]
+
+    async with async_step("Setup: seed an Active partner, suspend it (API), open its detail"):
+        partner = await seed_partner(
+            sa_partners_client,
+            created_resources.add,
+            approve=True,
+            payload=make_partner(name=company),
         )
-        logger.info("RESULT: partner suspended via UI (status={})", status)
+        await sa_partners_client.deactivate_partner(
+            partner.partner_id, reason="QA-AUTO: precondition for the reactivate TC"
+        )
+        await detail.open_partner(company, status="Suspended")
+        status = await detail.status()
+        assert status == "Suspended", f"precondition: partner must be Suspended, got {status!r}"
+
+    async with async_step("[1/2] Partner actions → Reactivate") as s:
+        offered = await detail.action_offered("Reactivate")
+        s.check(
+            "Partner actions → Reactivate",
+            "<offered>",
+            "<offered>" if offered else "<absent>",
+            ok=offered,
+        )
+        if not offered:
+            raise AssertionError(s.failure_message())  # nothing to reactivate with
+        text = await detail.reactivate_partner()
+        error = next(
+            (m for m in ("Failed", "Server Error", "should not be empty") if m in text), None
+        )
+        s.check("error banner", "<none>", error or "<none>", ok=error is None)
+
+    async with async_step("[2/2] The partner is Active again (badge + API)") as s:
+        status = await detail.wait_status(("Active",))
+        s.check("status badge", "Active", status)
+        api_status = (await sa_partners_client.get_partner(partner.partner_id)).data.get("status")
+        s.check("API status", "active", api_status)
+
+    logger.info("RESULT: suspended partner reactivated via UI (status={})", status)

@@ -17,9 +17,11 @@ from utils.log_helper import async_step
 
 # Keys that must never appear on a commission entry (no credential material).
 _SENSITIVE = ("password", "token", "secret", "pwd", "credential")
-# Commission status enum (from the sa-partners-api OpenAPI spec).
+# Commission status enum (from the sa-partners-api OpenAPI spec). `accrued` = a row written by
+# a client payment (accrual consumer) — every new commission since the per-payment accrual.
 _STATUS_ENUM = {
     "earned",
+    "accrued",
     "pending_approval",
     "approved",
     "paid",
@@ -42,45 +44,52 @@ async def test_partner_api_commissions_payouts_002(sa_commissions_client):
     env the per-row schema/filter checks WARN-skip (the list contract still holds).
     """
     limit = 5
-    async with async_step(f"[1/4] GET /v1/sa/commissions (page=1, limit={limit})"):
+    async with async_step(f"[1/4] GET /v1/sa/commissions (page=1, limit={limit})") as s:
         resp = await sa_commissions_client.list_commissions(page=1, limit=limit)
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert isinstance(resp.data, list), "`data` must be a list"
-        assert resp.total is not None and resp.total >= 0, "`total` must be a non-negative integer"
-        assert resp.message, "`message` should be present"
-        logger.info("CHECK envelope → OK (total={}, returned={})", resp.total, len(resp.data))
-
-    async with async_step("[2/4] Verify pagination (page size <= limit)"):
-        assert len(resp.data) <= limit, (
-            f"page size {len(resp.data)} must not exceed requested limit {limit}"
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("data", "<list>", type(resp.data).__name__, ok=isinstance(resp.data, list))
+        s.check(
+            "total", "<non-negative int>", resp.total, ok=resp.total is not None and resp.total >= 0
         )
-        logger.info("CHECK pagination → OK ({} <= {})", len(resp.data), limit)
+        s.check("message", "<present>", resp.message, ok=bool(resp.message))
+
+    async with async_step("[2/4] Verify pagination (page size <= limit)") as s:
+        s.check("page size", f"<= limit {limit}", len(resp.data), ok=len(resp.data) <= limit)
 
     if not resp.data:
         logger.warning(
-            "CHECK schema/filter — SKIPPED: commission ledger is empty on this environment "
+            "schema/filter SKIPPED: commission ledger is empty on this environment "
             "(no won deals → no commissions; the list contract above still holds)"
         )
         logger.info("RESULT: commission-ledger list contract verified (empty dataset)")
         return
 
-    async with async_step("[3/4] Verify each entry's schema + no sensitive field leaked"):
+    async with async_step("[3/4] Verify each entry's schema + no sensitive field leaked") as s:
+        bad: list[str] = []
         for e in resp.data:
-            assert isinstance(e, dict) and e, "each commission entry must be a non-empty object"
-            assert e.get("_id") or e.get("id"), "entry must carry an id"
-            status = e.get("status")
-            assert status in _STATUS_ENUM, f"entry status must be a valid enum, got {status!r}"
-            leaked = [k for k in e if any(s in str(k).lower() for s in _SENSITIVE)]
-            assert not leaked, f"commission entry must not expose sensitive keys: {leaked}"
-        logger.info("CHECK schema → OK ({} entries well-formed, no sensitive leak)", len(resp.data))
+            if not (isinstance(e, dict) and e):
+                bad.append("<not a non-empty object>")
+                continue
+            eid = e.get("_id") or e.get("id")
+            problems = [] if eid else ["no id"]
+            if e.get("status") not in _STATUS_ENUM:
+                problems.append(f"status={e.get('status')!r}")
+            if leaked := [k for k in e if any(w in str(k).lower() for w in _SENSITIVE)]:
+                problems.append(f"sensitive keys {leaked}")
+            if problems:
+                bad.append(f"{eid}: {', '.join(problems)}")
+        s.check(
+            f"{len(resp.data)} entries",
+            "<id, status in enum, no sensitive key>",
+            bad or "<all ok>",
+            ok=not bad,
+        )
 
-    async with async_step("[4/4] Verify a status filter returns only matching entries"):
+    async with async_step("[4/4] Verify a status filter returns only matching entries") as s:
         status = resp.data[0].get("status")
         filtered = await sa_commissions_client.list_commissions(limit=20, status=status)
-        assert all(x.get("status") == status for x in filtered.data), (
-            f"status filter must return only '{status}' entries"
-        )
-        logger.info("CHECK filter → OK (status='{}' → {} matching)", status, len(filtered.data))
+        other = [x.get("status") for x in filtered.data if x.get("status") != status]
+        s.check(f"status of {len(filtered.data)} row(s)", status, other or status, ok=not other)
 
     logger.info(
         "RESULT: commission-ledger list verified (total={}, paginated, filterable)", resp.total
@@ -108,27 +117,20 @@ async def test_partner_api_commissions_payouts_017(sa_commissions_client):
     ]
     gaps: list[str] = []
     for idx, (label, params, want_status, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject invalid list: {label}", soft=gaps):
+        async with async_step(f"[{idx}/{len(cases)}] Reject invalid list: {label}", soft=gaps) as s:
             r = await sa_commissions_client.raw_list_commissions(expected_status=None, **params)
             body = r.json()
             msg = str(body.get("message") or "")
-            assert r.status_code < 500, f"{label} must never 5xx, got {r.status_code}"
             if want_status is None:
-                logger.info(
-                    "OBSERVE {} → status {} (lenient default, not rejected)", label, r.status_code
+                s.check(
+                    "HTTP status",
+                    "< 500 (lenient default ok)",
+                    r.status_code,
+                    ok=r.status_code < 500,
                 )
                 continue
-            if r.status_code == want_status and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK ({}, msg~'{}')", label, r.status_code, hint)
-            else:
-                gaps.append(f"{label}: expected {want_status}, got {r.status_code}, msg={msg!r}")
-                logger.error(
-                    "CHECK {} → FAIL (expected {}, got {}, msg={!r})",
-                    label,
-                    want_status,
-                    r.status_code,
-                    msg,
-                )
+            s.check("HTTP status", want_status, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "commission-list negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all invalid commission-list attempts rejected (4xx, never 5xx)")
@@ -178,7 +180,7 @@ async def test_partner_api_commissions_payouts_006(sa_commissions_client, create
             new_rate2,
         )
 
-    async with async_step("[1/4] Upsert the SAME combo with a new rate"):
+    async with async_step("[1/4] Upsert the SAME combo with a new rate") as s:
         resp = await sa_commissions_client.upsert_rate(
             tier=tier,
             deal_type=dt,
@@ -186,43 +188,39 @@ async def test_partner_api_commissions_payouts_006(sa_commissions_client, create
             rate=new_rate,
             clawback_window_days=orig_claw,
         )
-        assert resp.status_code == 200, f"expected body statusCode 200, got {resp.status_code}"
-        assert resp.message, "`message` should confirm the upsert"
-        logger.info("CHECK upsert → OK (HTTP 201, message='{}')", resp.message)
+        s.check("body statusCode", 200, resp.status_code)
+        s.check("message", "<confirms the upsert>", resp.message, ok=bool(resp.message))
 
     async with async_step(
         "[2/4] New rate stored + prior value kept under previousRate (version trail)"
-    ):
+    ) as s:
         d = resp.data
-        assert d.get("rate") == new_rate, f"stored rate must be {new_rate}, got {d.get('rate')!r}"
-        assert (d.get("previousRate") or {}).get("rate") == orig_rate, (
-            f"previousRate must capture the prior rate {orig_rate}, got {d.get('previousRate')!r}"
+        s.check("rate", new_rate, d.get("rate"))
+        s.check("previousRate.rate", orig_rate, (d.get("previousRate") or {}).get("rate"))
+        s.check(
+            "combo (tier/dealType/commissionType)",
+            (tier, dt, ct),
+            (d.get("tier"), d.get("dealType"), d.get("commissionType")),
         )
-        assert (
-            d.get("tier") == tier and d.get("dealType") == dt and d.get("commissionType") == ct
-        ), "the (tier, dealType, commissionType) combo must be unchanged"
         combo_id = d.get("_id")
-        logger.info("CHECK stored+version → OK (rate={}, previousRate={})", new_rate, orig_rate)
 
     async with async_step(
         "[3/4] GET reflects the new rate + still exactly ONE row for the combo (in-place, no duplicate)"
-    ):
+    ) as s:
         rows2 = await sa_commissions_client.list_rate_table()
         mine = [
             r
             for r in rows2
             if r["tier"] == tier and r["dealType"] == dt and r["commissionType"] == ct
         ]
-        assert len(mine) == 1, (
-            f"upsert must not duplicate the combo: expected 1 row, got {len(mine)}"
-        )
-        assert mine[0].get("rate") == new_rate, "GET must reflect the upserted rate"
-        assert mine[0].get("_id") == combo_id, "same row id (updated in place, not a new row)"
-        logger.info("CHECK persisted → OK (1 row, rate={}, same _id)", new_rate)
+        s.check("rows for the combo", 1, len(mine))
+        if mine:
+            s.check("rate (GET)", new_rate, mine[0].get("rate"))
+            s.check("_id (updated in place)", combo_id, mine[0].get("_id"))
 
     async with async_step(
         "[4/4] Repeat upsert (2nd new rate) is in-place — no duplicate, previousRate advances"
-    ):
+    ) as s:
         resp2 = await sa_commissions_client.upsert_rate(
             tier=tier,
             deal_type=dt,
@@ -230,20 +228,15 @@ async def test_partner_api_commissions_payouts_006(sa_commissions_client, create
             rate=new_rate2,
             clawback_window_days=orig_claw,
         )
-        assert resp2.data.get("rate") == new_rate2, "second upsert must store the 2nd rate"
-        assert (resp2.data.get("previousRate") or {}).get("rate") == new_rate, (
-            "previousRate must advance to the 1st upsert value"
-        )
+        s.check("rate", new_rate2, resp2.data.get("rate"))
+        s.check("previousRate.rate", new_rate, (resp2.data.get("previousRate") or {}).get("rate"))
         rows3 = await sa_commissions_client.list_rate_table()
         mine3 = [
             r
             for r in rows3
             if r["tier"] == tier and r["dealType"] == dt and r["commissionType"] == ct
         ]
-        assert len(mine3) == 1, (
-            "repeat upsert must stay a single row (mutating in-place, not a create)"
-        )
-        logger.info("CHECK repeat → OK (in-place, rate={}, still 1 row)", new_rate2)
+        s.check("rows for the combo", 1, len(mine3))
 
     logger.info(
         "RESULT: rate-table upsert verified (in-place, versioned via previousRate); "
@@ -291,14 +284,13 @@ async def test_partner_api_commissions_payouts_018(sa_commissions_client):
     ]
     gaps: list[str] = []
     for idx, (label, body, hint) in enumerate(cases, start=1):
-        async with async_step(f"[{idx}/{len(cases)}] Reject invalid upsert: {label}", soft=gaps):
+        async with async_step(
+            f"[{idx}/{len(cases)}] Reject invalid upsert: {label}", soft=gaps
+        ) as s:
             r = await sa_commissions_client.raw_upsert_rate(body, expected_status=None)
             msg = str(r.json().get("message") or "")
-            if r.status_code == 400 and hint.lower() in msg.lower():
-                logger.info("CHECK {} → OK (400, msg~'{}')", label, hint)
-            else:
-                gaps.append(f"{label}: status={r.status_code}, msg={msg!r}")
-                logger.error("CHECK {} → FAIL (status={}, msg={!r})", label, r.status_code, msg)
+            s.check("HTTP status", 400, r.status_code)
+            s.check("message", f"contains {hint!r}", msg, ok=hint.lower() in msg.lower())
 
     assert not gaps, "rate-upsert negative gaps:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: all {} invalid rate-upsert attempts rejected with 400", len(cases))

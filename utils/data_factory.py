@@ -21,10 +21,7 @@ the endpoints are finalized — the structure here is a sensible starting point,
 not a guarantee of the backend schema.
 """
 
-import os
 import uuid
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 from faker import Faker
@@ -33,75 +30,14 @@ from faker import Faker
 # ``_fake.unique`` — the latter only dedupes within a single process.
 _fake = Faker()
 
-# ── Real-data profile ─────────────────────────────────────────────────────────
-# The runner's REAL_TEST_DATA flag (or --real-data) exports TEST_DATA_PROFILE=real;
-# the factories then build payloads from config/blazeup/test_data.yaml (a real person,
-# a real-looking company) instead of Faker. Uniqueness is NOT given up: every record
-# still carries a run token (plus-addressed email, suffixed name/domain), because the
-# BE rejects a repeated partner email / own-open prospect name and flags a repeated
-# prospect+country as a conflict. Default is random — CI never sees personal data.
-TEST_DATA_PROFILE_ENV = "TEST_DATA_PROFILE"
-_REAL_DATA_FILE = Path(__file__).resolve().parents[1] / "config" / "blazeup" / "test_data.yaml"
-
-
-def real_data_enabled() -> bool:
-    """True when the run asked for real data (runner flag REAL_TEST_DATA / --real-data)."""
-    return os.environ.get(TEST_DATA_PROFILE_ENV, "").strip().lower() == "real"
-
-
-@lru_cache(maxsize=1)
-def _real() -> dict[str, Any]:
-    """The parsed test_data.yaml — loaded once, only when real data is enabled."""
-    import yaml
-
-    if not _REAL_DATA_FILE.exists():
-        raise RuntimeError(
-            f"REAL_TEST_DATA is on but {_REAL_DATA_FILE} does not exist — copy "
-            "config/blazeup/test_data.example.yaml to test_data.yaml and fill it in, "
-            "or run without --real-data."
-        )
-    data = yaml.safe_load(_REAL_DATA_FILE.read_text(encoding="utf-8")) or {}
-    for section, key in (("contact", "email"), ("partner", "name"), ("deal", "company")):
-        if not (data.get(section) or {}).get(key):
-            raise RuntimeError(f"{_REAL_DATA_FILE.name}: `{section}.{key}` is required")
-    return data
-
-
-def _plus(email: str, label: str) -> str:
-    """you@co.com -> you+<label>@co.com: unique per record, same real inbox."""
-    local, _, domain = email.partition("@")
-    return f"{local.split('+', 1)[0]}+{label}@{domain}"
-
-
-def _real_phone() -> dict[str, str]:
-    c = _real()["contact"]
-    return {"number": str(c.get("phone") or "0987654321"), "countryCode": c.get("country", "VN")}
-
-
-def contact_full_name() -> str:
-    """Primary-contact full name for the register wizard (real person or a QA label)."""
-    if real_data_enabled():
-        c = _real()["contact"]
-        return f"{c.get('first_name', '')} {c.get('last_name', '')}".strip()
-    return "QA-AUTO Contact"
-
-
-def contact_country_name() -> str | None:
-    """Country as the wizard's dropdown spells it (real profile), or None = pick the first."""
-    return _real()["contact"].get("country_name") if real_data_enabled() else None
-
 
 def company_name(label: str) -> str:
-    """A unique PROSPECT company name: '<deal.company> <token>' or 'QA-AUTO <label> <token>'."""
-    if real_data_enabled():
-        return f"{_real()['deal']['company']} {_token(6)}"
+    """A unique PROSPECT company name: 'QA-AUTO <label> <token>'."""
     return f"QA-AUTO {label} {_token(12)}"
 
 
 def partner_name(label: str) -> str:
-    """A unique PARTNER organisation name: '<partner.name> <token>' or 'QA-AUTO <label> <token>'."""
-    if real_data_enabled():
-        return f"{_real()['partner']['name']} {_token(6)}"
+    """A unique PARTNER organisation name: 'QA-AUTO <label> <token>'."""
     return f"QA-AUTO {label} {_token(12)}"
 
 
@@ -159,11 +95,7 @@ def unique_email(domain: str = "mailinator.com") -> str:
     "already exists" (this is what flaked partner/deal setups). A short uuid token makes
     the local-part globally unique; the readable username keeps it identifiable and '+'
     tagging keeps it one real inbox.
-
-    Real profile: the configured real mailbox, plus-addressed (``you+qa-<token>@co``).
     """
-    if real_data_enabled():
-        return _plus(_real()["contact"]["email"], f"qa-{_token(8)}")
     return f"qa.auto+{_fake.user_name()}-{_token()}@{domain}"
 
 
@@ -173,12 +105,7 @@ def unique_domain(tld: str = "com") -> str:
     ``fake.unique.domain_name()`` repeats across runs (same reason as ``unique_email``);
     a persisted tenant domain then collides. The ``qa-auto-`` label keeps it identifiable
     and bulk-cleanable, and the uuid token guarantees global uniqueness.
-
-    Real profile: ``<deal.domain>-<token>.<tld>`` (callers that need the bare label
-    keep splitting on the first dot, as they already do).
     """
-    if real_data_enabled():
-        return f"{_real()['deal'].get('domain', 'demo')}-{_token(6)}.{tld}"
     return f"qa-auto-{_token(10)}.{tld}"
 
 
@@ -235,15 +162,6 @@ def make_partner(**overrides: Any) -> dict[str, Any]:
         "phone": phone_detail(),
         "website": _fake.url(),
     }
-    if real_data_enabled():
-        r = _real()
-        tok = _token(6)
-        data.update(
-            name=f"{r['partner']['name']} {tok}",
-            email=_plus(r["contact"]["email"], f"partner-{tok}"),
-            phone=_real_phone(),
-            website=r["partner"].get("website") or data["website"],
-        )
     data.update(overrides)
     return data
 
@@ -261,13 +179,6 @@ def make_partner_user(partner_id: str, **overrides: Any) -> dict[str, Any]:
         "lastName": _fake.last_name(),
         "role": "admin",
     }
-    if real_data_enabled():
-        c = _real()["contact"]
-        data.update(
-            email=_plus(c["email"], f"user-{_token(6)}"),
-            firstName=c.get("first_name") or data["firstName"],
-            lastName=c.get("last_name") or data["lastName"],
-        )
     data.update(overrides)
     return data
 
@@ -324,8 +235,16 @@ def make_deal(partner_id: str, plan_id: str, **overrides: Any) -> dict[str, Any]
 
     Required by the API: ``dealType`` (referral / reseller / co_sell), ``tenantDomain``,
     ``prospectName``, ``prospectCountry``, ``estimatedAcvCents``, ``numberOfEmployee``,
-    ``billingCycle`` (monthly / annual), ``expectedCloseDate``, plus ``planId``
-    (a published billing plan; or pass an inline ``billingPlan``).
+    ``expectedCloseDate``, plus ``planId`` (a published catalog plan).
+
+    ``billingCycle`` and ``currency`` are sent ONLY when there is no ``planId``. Contract
+    change deployed 2026-10-20 (between 11:24 and 16:02): with a catalog plan "the catalog
+    plan decides the billing cycle and currency", and sending either one is refused 400
+    "An existing plan already sets the billing cycle and currency". Until then both were
+    required, which is why every call site used to send them.
+
+    An explicit override still wins (``overrides`` is applied last), so a negative TC can
+    send ``currency=`` / ``billingCycle=`` alongside a plan on purpose.
     """
     data: dict[str, Any] = {
         "partnerId": partner_id,
@@ -337,50 +256,95 @@ def make_deal(partner_id: str, plan_id: str, **overrides: Any) -> dict[str, Any]
         "prospectPhone": phone_detail(),
         "prospectCountry": "US",
         "estimatedAcvCents": _fake.random_int(min=1_000_00, max=5_000_000_00),
-        "currency": "USD",  # required by CreateDealDto (ISO 4217) — ACV/plan-budget currency
-        "numberOfEmployee": _fake.random_int(min=10, max=5000),
-        "billingCycle": "annual",
+        # The seat count is checked again at win (2026-11-03): above the plan's cap the
+        # provisioning refuses it — 422 "This plan does not support overage — max 50 seats".
+        # Kept inside the smallest cap seen so a win never fails on random data.
+        "numberOfEmployee": _fake.random_int(min=10, max=50),
         "expectedCloseDate": "2026-12-31",
         "notes": tag(_fake.sentence()),
     }
-    if real_data_enabled():
-        r = _real()
-        d, c = r["deal"], r["contact"]
-        tok = _token(6)
-        data.update(
-            # A bare subdomain LABEL, as the BE DTO example ('saigon-logistics') and the
-            # wizard's domain rule expect — unique per record.
-            tenantDomain=f"{d.get('domain', 'demo')}-{tok}",
-            prospectName=f"{d['company']} {tok}",
-            prospectEmail=_plus(c["email"], f"deal-{tok}"),
-            prospectPhone=_real_phone(),
-            prospectCountry=c.get("country", "VN"),
-            numberOfEmployee=int(d.get("headcount") or data["numberOfEmployee"]),
-            notes=f"Real-data run ({tok})",
-        )
+    if not plan_id:
+        # No catalog plan → the deal carries its own billing terms (custom / inline plan).
+        data.update(currency="USD", billingCycle="annual")
     data.update(overrides)
     return data
 
 
+def make_custom_plan_deal(
+    partner_id: str,
+    module: dict[str, str],
+    *,
+    currency: str = "USD",
+    plan_currency: str = "USD",
+    **overrides: Any,
+) -> dict[str, Any]:
+    """A deal on a CUSTOM (inline) plan — the only path where the deal carries `currency`.
+
+    Since 2026-10-20 a catalog plan (``planId``) decides the billing cycle and currency and
+    any client-sent value is refused 400. Here there is no ``planId``: ``isCustomPlan`` is
+    true, the plan is described inline, and ``billingCycle`` + ``currency`` are REQUIRED.
+    The BE publishes a sa-plans plan-create event and registers the deal with
+    ``planId=null``; measured 2026-10-20, eleven such deals left the plan catalog's total
+    unchanged, so this does not pollute the catalog other tests pick plans from.
+
+    ``module`` is one ``{_id, name}`` from ``SaDealsClient.pick_plan_module()``.
+    ``currency`` is the DEAL's; ``plan_currency`` is the inline plan's ``preferredCurrency``.
+    """
+    data = make_deal(partner_id, "", **overrides)
+    data.pop("planId", None)
+    data.update(
+        isCustomPlan=True,
+        currency=currency,
+        billingCycle="annual",
+        plan={
+            "numberOfEmployee": data["numberOfEmployee"],
+            "preferredCurrency": plan_currency,
+            "budgetCents": 1_000_000,
+            "modules": [{"_id": module["_id"], "name": module["name"]}],
+        },
+    )
+    data.update(overrides)
+    return data
+
+
+# "Information Technology" in the SA industry catalog (25 rows, probed 2026-10-19). Only a
+# fallback for call sites with no client to look the catalog up with — prefer
+# SaDealsClient.pick_industry_id(), which survives the catalog being re-seeded.
+_FALLBACK_INDUSTRY_ID = "21"
+
+
 def make_win_intake(
-    plan_id: str, tenant_domain: str | None = None, **overrides: Any
+    plan_id: str,
+    tenant_domain: str | None = None,
+    industry_id: str | None = None,
+    **overrides: Any,
 ) -> dict[str, Any]:
     """Build a ``WinDealDto`` body (POST /v1/sa/deals/{id}/win).
 
-    In BOTH profiles ``tenantDomain`` is the DEAL's own domain when ``tenant_domain`` is
+    ``tenantDomain`` is the DEAL's own domain when ``tenant_domain`` is
     passed, so registration and win never disagree (the BE takes ``dto.tenantDomain`` over
     the deal's, so a mismatch would provision a tenant under a domain nobody registered),
     and ``adminPhoneNumber`` is always sent — the win requires it (the UI's "reuse prospect
     phone" fallback does not fire). countryCode is ISO alpha-2, like every PhoneDetail.
-    Real profile: the tenant admin is the configured real person (credentials mail lands
-    in their inbox, plus-addressed per run); company/industry/region come from the YAML.
+
+    ``industry_id`` is an id from the SA industry catalog
+    (``SaDealsClient.pick_industry_id()``), NOT a label: the DTO documents "Industry id
+    from sa catalog". This used to send the literal "Technology", which the catalog does
+    not contain, and the BE answered 422 ``[PARTNER_NOT_ACTIVE]`` — a message about a
+    different thing entirely (2026-10-19). The fallback below keeps old call sites working;
+    pass the looked-up id whenever a client is at hand.
     """
     data: dict[str, Any] = {
         "companyWebsite": "https://qa-auto-win.example.com",
-        "industry": "Technology",
+        "industry": industry_id or _FALLBACK_INDUSTRY_ID,
         "adminFirstName": "QA",
         "adminLastName": "AutoWin",
-        "adminEmail": "qa.auto+win@mailinator.com",
+        # Unique per call, for the same reason as tenantDomain below. A win now PROVISIONS a
+        # real tenant (first seen working on staging 2026-10-20), and the admin email must be
+        # unique across tenants: with the old fixed "qa.auto+win@mailinator.com" every win
+        # after the first answered 409 "[EMAIL_CONFLICT] The admin email is already used by
+        # another tenant".
+        "adminEmail": unique_email(),
         "companyName": "QA-AUTO Won Co",
         # A bare LABEL, never a dotted domain: the BE refuses "qa-auto-won.example.com"
         # with 400 "not valid … lowercase letters, numbers and hyphens only" (2026-10-08).
@@ -396,24 +360,5 @@ def make_win_intake(
         "actualAcvCents": 7_500_000,
         "notes": "QA-AUTO win",
     }
-    if real_data_enabled():
-        r = _real()
-        d, c = r["deal"], r["contact"]
-        tok = _token(6)
-        domain = tenant_domain or f"{d.get('domain', 'demo')}-{tok}"
-        data.update(
-            tenantDomain=domain,
-            companyWebsite=f"https://{domain}.example.com",
-            industry=d.get("industry") or data["industry"],
-            adminFirstName=c.get("first_name") or data["adminFirstName"],
-            adminLastName=c.get("last_name") or data["adminLastName"],
-            adminEmail=_plus(c["email"], f"tenant-{tok}"),
-            companyName=f"{d['company']} {tok}",
-            numberOfEmployee=int(d.get("headcount") or data["numberOfEmployee"]),
-            region=d.get("region") or data["region"],
-            country=c.get("country", "VN"),
-            adminPhoneNumber=_real_phone(),
-            notes=f"Real-data win ({tok})",
-        )
     data.update(overrides)
     return data

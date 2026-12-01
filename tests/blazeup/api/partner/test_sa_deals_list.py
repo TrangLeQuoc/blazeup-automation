@@ -36,9 +36,7 @@ def _envelope(resp) -> dict:
 
 @pytest.mark.api
 @pytest.mark.regression
-async def test_partner_api_deal_registration_pipeline_035(
-    sa_partners_client, sa_deals_client, settings, created_resources
-):
+async def test_partner_api_deal_registration_pipeline_035(referral_portal, sa_deals_client):
     """PARTNER_API_DEAL_REGISTRATION_PIPELINE_035: SA lists deals - filters narrow the result.
 
     Registers one deal, then proves each filter actually narrows: `partnerId` returns only that
@@ -48,10 +46,8 @@ async def test_partner_api_deal_registration_pipeline_035(
 
     Precondition: an ACTIVE partner with a portal session and one registered deal.
     """
-    async with async_step("[1/7] Setup: an active partner registers one deal"):
-        portal, partner_id, _uid = await mint_partner_session(sa_partners_client, settings)
-        created_resources.add(lambda: sa_partners_client.delete_partner(partner_id))
-        created_resources.add(portal.close)
+    async with async_step("[1/7] Setup: the Referral partner registers one deal"):
+        portal, partner_id, _uid = referral_portal
 
         plan_id = await sa_deals_client.pick_billing_plan_id()
         created = (await portal.register_deal(make_deal(None, plan_id, **make_prospect()))).json()
@@ -60,67 +56,75 @@ async def test_partner_api_deal_registration_pipeline_035(
         assert deal_id, "precondition: the partner must be able to register a deal"
         logger.info("SETUP: partner={} deal={} status={}", partner_id, deal_id, deal.get("status"))
 
-    async with async_step("[2/7] GET the unfiltered list → a valid, non-empty page"):
+    async with async_step("[2/7] GET the unfiltered list → a valid, non-empty page") as s:
         body = _envelope(await sa_deals_client.list_deals(params={"limit": 5}))
-        assert body["total"] > 0, "the SA deal list is empty — the environment has no deals"
-        assert len(body["data"]) <= 5, f"limit=5 returned {len(body['data'])} rows"
-        logger.info("CHECK unfiltered list → OK (total={})", body["total"])
+        s.check("total", "> 0", body["total"], ok=body["total"] > 0)
+        s.check("page size", "<= limit 5", len(body["data"]), ok=len(body["data"]) <= 5)
 
-    async with async_step("[3/7] Filter by partnerId → only that partner, and our deal is there"):
+    async with async_step(
+        "[3/7] Filter by partnerId → only that partner, and our deal is there"
+    ) as s:
         body = _envelope(
             await sa_deals_client.list_deals(params={"partnerId": partner_id, "limit": 50})
         )
         rows = body["data"]
-        assert rows, f"partnerId={partner_id} returned nothing although it just registered a deal"
-        foreign = [d for d in rows if str(d.get("partnerId")) != str(partner_id)]
-        assert not foreign, (
-            f"the partnerId filter was accepted and ignored: {len(foreign)} of {len(rows)} rows "
-            "belong to another partner"
-        )
-        assert any(d.get("_id") == deal_id for d in rows), (
-            "the registered deal is not in its own partner's list"
-        )
-        logger.info("CHECK partnerId filter narrows correctly → OK (n={})", len(rows))
+        foreign = [d.get("partnerId") for d in rows if str(d.get("partnerId")) != str(partner_id)]
+        s.check("rows", ">= 1", len(rows), ok=bool(rows))
+        s.check("partnerId of every row", partner_id, foreign or partner_id, ok=not foreign)
+        found = any(d.get("_id") == deal_id for d in rows)
+        s.check("registered deal in list", deal_id, deal_id if found else "<absent>", ok=found)
+        assert found, "the registered deal must be listed"  # step 4 reads its row
 
-    async with async_step("[4/7] Verify the deal row is well-formed and leaks nothing"):
+    async with async_step("[4/7] Verify the deal row is well-formed and leaks nothing") as s:
         row = next(d for d in rows if d.get("_id") == deal_id)
-        for field in ("_id", "partnerId", "dealType", "status", "prospectName", "createdAt"):
-            assert field in row, f"deal row is missing `{field}`: {sorted(row)}"
-        assert row["status"] in _STATUSES, f"status outside the enum: {row['status']!r}"
-        assert row["dealType"] in _DEAL_TYPES, f"dealType outside the enum: {row['dealType']!r}"
-        leaked = sorted(k for k in row if any(s.lower() in k.lower() for s in _SENSITIVE))
-        assert not leaked, f"credential material exposed in a deal row: {leaked}"
-        logger.info("CHECK deal row typed and clean → OK")
+        missing = [
+            f
+            for f in ("_id", "partnerId", "dealType", "status", "prospectName", "createdAt")
+            if f not in row
+        ]
+        s.check("required fields", "<all present>", missing or "<all present>", ok=not missing)
+        s.check(
+            "status", f"one of {_STATUSES}", row.get("status"), ok=row.get("status") in _STATUSES
+        )
+        s.check(
+            "dealType",
+            f"one of {_DEAL_TYPES}",
+            row.get("dealType"),
+            ok=row.get("dealType") in _DEAL_TYPES,
+        )
+        leaked = sorted(k for k in row if any(w.lower() in k.lower() for w in _SENSITIVE))
+        s.check("credential keys", "<none>", leaked or "<none>", ok=not leaked)
 
-    async with async_step("[5/7] Filter by status → every row carries that status"):
+    async with async_step("[5/7] Filter by status → every row carries that status") as s:
         status = row["status"]
         body = _envelope(
             await sa_deals_client.list_deals(params={"partnerId": partner_id, "status": status})
         )
-        wrong = [d.get("status") for d in body["data"] if d.get("status") != status]
-        assert not wrong, f"status={status!r} returned rows with {sorted(set(wrong))}"
-        logger.info("CHECK status filter → OK (status={})", status)
+        wrong = sorted({d.get("status") for d in body["data"] if d.get("status") != status})
+        s.check(f"status of {len(body['data'])} row(s)", status, wrong or status, ok=not wrong)
 
-    async with async_step("[6/7] Filter by dealType → every row carries that type"):
+    async with async_step("[6/7] Filter by dealType → every row carries that type") as s:
         deal_type = row["dealType"]
         body = _envelope(
             await sa_deals_client.list_deals(
                 params={"partnerId": partner_id, "dealType": deal_type}
             )
         )
-        wrong = [d.get("dealType") for d in body["data"] if d.get("dealType") != deal_type]
-        assert not wrong, f"dealType={deal_type!r} returned rows with {sorted(set(wrong))}"
-        logger.info("CHECK dealType filter → OK (dealType={})", deal_type)
+        wrong = sorted({d.get("dealType") for d in body["data"] if d.get("dealType") != deal_type})
+        s.check(
+            f"dealType of {len(body['data'])} row(s)", deal_type, wrong or deal_type, ok=not wrong
+        )
 
-    async with async_step("[7/7] Pagination caps the page without changing the total"):
+    async with async_step("[7/7] Pagination caps the page without changing the total") as s:
         full = _envelope(await sa_deals_client.list_deals(params={"limit": 50}))
         one = _envelope(await sa_deals_client.list_deals(params={"limit": 1}))
-        assert len(one["data"]) == 1, f"limit=1 returned {len(one['data'])} rows"
-        assert one["total"] == full["total"], (
-            f"`total` changed with the page size: {one['total']} vs {full['total']} — it must "
-            "count the whole result set, not the page"
+        s.check("page size (limit=1)", 1, len(one["data"]))
+        s.check(
+            "total (limit=1)",
+            f"== total at limit=50 ({full['total']})",
+            one["total"],
+            ok=one["total"] == full["total"],
         )
-        logger.info("CHECK limit caps the page, total unchanged → OK (total={})", one["total"])
 
     logger.info("RESULT: SA deal list verified — every filter narrows, nothing leaks")
 
@@ -140,58 +144,43 @@ async def test_partner_api_deal_registration_pipeline_036(sa_deals_client):
 
     async with async_step(
         "[1/4] Values outside an enum → 400 naming the allowed values", soft=gaps
-    ):
+    ) as s:
         for param, allowed in (("status", _STATUSES), ("dealType", _DEAL_TYPES)):
             resp = await sa_deals_client.list_deals(params={param: "bogus"}, expected_status=None)
-            if resp.status_code != 400:
-                gaps.append(f"{param}='bogus' answered {resp.status_code}, expected 400")
-            elif missing := [v for v in allowed if v not in resp.text]:
-                gaps.append(f"the 400 for a bad {param} does not list {missing}")
-            else:
-                logger.info("CHECK {}='bogus' → 400 listing every allowed value → OK", param)
+            missing = [v for v in allowed if v not in resp.text]
+            s.check(
+                f"{param}=bogus",
+                "400 listing every allowed value",
+                resp.status_code if not missing else f"{resp.status_code}, not listing {missing}",
+                ok=resp.status_code == 400 and not missing,
+            )
 
-    async with async_step("[2/4] Malformed partnerId → 400", soft=gaps):
+    async with async_step("[2/4] Malformed partnerId → 400", soft=gaps) as s:
         resp = await sa_deals_client.list_deals(
             params={"partnerId": "not-an-id"}, expected_status=None
         )
-        if resp.status_code != 400:
-            gaps.append(f"partnerId='not-an-id' answered {resp.status_code}, expected 400")
-        else:
-            logger.info("CHECK malformed partnerId → 400 → OK")
+        s.check("HTTP status (partnerId=not-an-id)", 400, resp.status_code)
 
-    async with async_step("[3/4] Bad pagination → 400, never a silent default", soft=gaps):
+    async with async_step("[3/4] Bad pagination → 400, never a silent default", soft=gaps) as s:
+        # Accepted, these return the WHOLE table in one page; limit=-1 IS refused, so the
+        # validation exists and misses these. BUG-API-025, confirm with BE.
         for params in ({"limit": -1}, {"limit": 0}, {"page": "abc"}):
             resp = await sa_deals_client.list_deals(params=params, expected_status=None)
-            if resp.status_code != 400:
-                n = len((resp.json().get("data") or []) if resp.status_code < 400 else [])
-                gaps.append(
-                    f"{params} answered {resp.status_code} with {n} row(s) instead of 400 — a "
-                    "nonsensical page size must be refused, not quietly ignored. It is not "
-                    "ignored down to a default either: the response carries the WHOLE table in "
-                    "one page, so a caller can pull every deal in the system with one request. "
-                    "limit=-1 IS refused with 400, so the validation exists and simply misses "
-                    "these. BUG-API-025, confirm with BE"
-                )
-            else:
-                logger.info("CHECK {} → 400 → OK", params)
+            actual = (
+                f"{resp.status_code} with {len(resp.json().get('data') or [])} row(s)"
+                if resp.status_code < 400
+                else resp.status_code
+            )
+            s.check(f"{params}", 400, actual, ok=resp.status_code == 400)
 
     async with async_step(
         "[4/4] A well-formed id that matches nothing → 200, empty page", soft=gaps
-    ):
+    ) as s:
         resp = await sa_deals_client.list_deals(params={"partnerId": _GHOST}, expected_status=None)
-        if resp.status_code != 200:
-            gaps.append(
-                f"a ghost partnerId answered {resp.status_code}; a valid-format id with no "
-                "matches is an empty result, not an error"
-            )
-        else:
+        s.check("HTTP status (ghost partnerId)", 200, resp.status_code)
+        if resp.status_code == 200:
             body = _envelope(resp)
-            if body["total"] != 0 or body["data"]:
-                gaps.append(
-                    f"a ghost partnerId returned {body['total']} row(s) — the filter was ignored"
-                )
-            else:
-                logger.info("CHECK ghost partnerId → 200 empty → OK")
+            s.check("total / rows (ghost partnerId)", (0, 0), (body["total"], len(body["data"])))
 
     assert not gaps, "Gaps on GET /v1/sa/deals:\n  - " + "\n  - ".join(gaps)
     logger.info("RESULT: every invalid filter refused, empty result distinguished from an error")

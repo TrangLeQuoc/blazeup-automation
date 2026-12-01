@@ -21,6 +21,10 @@ from api_clients.base_client import (
 
 _DEALS_PATH = "/sa-partners-api/v1/sa/deals"
 _BILLING_PLANS_PATH = "/sa-plans-api/v1/billing-plans"  # read-only catalog (sa-plans-api)
+_MAX_PLAN_PAGES = 50  # 5,000 plans — far above the catalog; only a guard against a loop
+# Editions a partner can register a deal on (the portal catalogue filters to these).
+_STANDARD_EDITIONS = ("starter", "pro", "enterprise")
+_INDUSTRIES_PATH = "/sa-partners-api/common/industries"  # read-only catalog (25 rows)
 
 
 class DealWriteResponse(BaseModel):
@@ -72,19 +76,72 @@ class SaDealsClient(BaseClient):
                 deal_id, required_approvers=1, approvers=[self.approver_user_id]
             )
 
+    async def pick_industry_id(
+        self, name: str = "Information Technology", *, expected_status: int = 200
+    ) -> str:
+        """Return an industry id from the SA catalog — what ``WinDealDto.industry`` wants.
+
+        The field is documented as "Industry id from sa catalog", NOT a free-text label.
+        The win intake used to send the literal ``"Technology"``, which is not in the
+        catalog at all (25 rows; the closest is "Information Technology", id 21) — the BE
+        then answered 422 ``[PARTNER_NOT_ACTIVE]``, a message about something else entirely,
+        which sent the investigation after a non-existent partner bug (2026-10-19).
+
+        Matches *name* case-insensitively, then falls back to the first row, so a renamed
+        catalog entry degrades to a valid id instead of a 422.
+        """
+        rows = (await self.get(_INDUSTRIES_PATH, expected_status=expected_status)).json().get(
+            "data"
+        ) or []
+        if not rows:
+            raise RuntimeError("the SA industry catalog is empty — cannot build a win intake")
+        wanted = name.strip().lower()
+        row = next((r for r in rows if str(r.get("name", "")).strip().lower() == wanted), rows[0])
+        return str(row.get("_id"))
+
+    async def pick_plan_module(self) -> dict[str, str]:
+        """Return one ``{_id, name}`` from the plan-modules catalog (sa-plans-api).
+
+        A CUSTOM-plan deal (``isCustomPlan: true``) carries an inline plan whose ``modules``
+        must name at least one real module — this is the picker the UI uses. Prefers an
+        ACTIVE row and falls back to the first one.
+        """
+        body = (
+            await self.get(
+                f"{_BILLING_PLANS_PATH}/plan-modules",
+                expected_status=200,
+                max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+                timeout=SETUP_HTTP_TIMEOUT_S,
+            )
+        ).json()
+        rows = body.get("data") or []
+        if isinstance(rows, dict):
+            rows = rows.get("items") or rows.get("modules") or []
+        if not rows:
+            raise RuntimeError("the plan-modules catalog is empty — cannot build a custom plan")
+        row = next((r for r in rows if r.get("status") == "ACTIVE"), rows[0])
+        return {"_id": str(row["_id"]), "name": str(row["name"])}
+
     async def pick_billing_plan_id(self, *, expected_status: int | tuple[int, ...] = 200) -> str:
         """Return a published billing plan's id — needed to register a deal.
 
-        Reads the billing-plan catalog (sa-plans-api). Prefers a ``published``
-        plan; falls back to the first plan returned.
+        Reads the billing-plan catalog (sa-plans-api). Prefers a ``published`` STANDARD
+        edition (starter/pro/enterprise); falls back to any published plan, then to the
+        first plan returned.
+
+        Custom plans (``custom-plan-…``, minted per deal by the custom-plan TCs) are
+        published too and sort first, but a partner cannot register on one — the portal
+        answers 404 "We couldn't find an available billing plan" (2026-10-21, TC 2061403).
         """
         response = await self.get(
-            _BILLING_PLANS_PATH, params={"limit": 20}, expected_status=expected_status
+            _BILLING_PLANS_PATH, params={"limit": 50}, expected_status=expected_status
         )
         plans = response.json().get("data") or []
         if not plans:
             raise RuntimeError("no billing plans available to register a deal")
-        published = next((p for p in plans if p.get("status") == "published"), plans[0])
+        live = [p for p in plans if p.get("status") == "published"]
+        standard = [p for p in live if p.get("edition") in _STANDARD_EDITIONS]
+        published = (standard or live or plans)[0]
         # Register requires the plan's Mongo **_id** (ObjectId). The human-readable
         # slug ('planId') is now rejected with 400 "Invalid id: '<slug>'" (BE
         # contract — verified 2026-07-24). Prefer _id; fall back to planId only if
@@ -96,6 +153,27 @@ class SaDealsClient(BaseClient):
             )
         return plan_id
 
+    async def list_billing_plans(self, **params: Any) -> list[dict[str, Any]]:
+        """Every billing plan matching *params* (``status``, ``edition`` …), all pages."""
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        # Capped, and stops on a page that adds nothing new: a backend that ignores `page`
+        # would otherwise hand back the same full page forever and hang the run.
+        for page in range(1, _MAX_PLAN_PAGES + 1):
+            response = await self.get(
+                _BILLING_PLANS_PATH, params={**params, "page": page, "limit": 100}
+            )
+            data = response.json().get("data") or []
+            batch = data.get("items", []) if isinstance(data, dict) else data
+            ids = {str(p.get("_id") or p.get("planId") or id(p)) for p in batch}
+            if not ids - seen:
+                return rows
+            seen |= ids
+            rows += batch
+            if len(batch) < 100:
+                return rows
+        return rows
+
     async def raw_get_billing_plan(
         self,
         plan_id: str,
@@ -104,6 +182,18 @@ class SaDealsClient(BaseClient):
     ) -> httpx.Response:
         """GET a billing plan by id (sa-plans-api) — used to prove a planId is absent."""
         return await self.get(f"{_BILLING_PLANS_PATH}/{plan_id}", expected_status=expected_status)
+
+    async def get_plan_currency(self, plan_id: str) -> str:
+        """Return the ISO currency a billing plan is priced in (e.g. ``INR``).
+
+        A deal registered against a plan is denominated in the PLAN's currency — the BE
+        resolves it from the plan in the DB, not from the `currency` the client sends.
+        """
+        response = await self.raw_get_billing_plan(plan_id, expected_status=200)
+        currency = str((response.json().get("data") or {}).get("currency") or "").upper()
+        if not currency:
+            raise RuntimeError(f"billing plan {plan_id} carries no currency")
+        return currency
 
     async def register_deal(
         self,
@@ -129,6 +219,36 @@ class SaDealsClient(BaseClient):
     ) -> httpx.Response:
         """Raw POST register for negative tests — no schema validation."""
         return await self.post(_DEALS_PATH, json=payload, expected_status=expected_status)
+
+    async def assign_tenant(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_status: int | tuple[int, ...] | None = 201,
+    ) -> httpx.Response:
+        """POST attach an EXISTING tenant to a partner — creates a won deal + attribution.
+
+        The only way automation can mint a "My Clients" row today: the normal route (register
+        → approve → win → async provisioning) cannot be driven, because ``/win`` is uncallable
+        while BUG-API-043 is open and staging's provisioning worker leaves won deals unresolved.
+        This endpoint stamps ``status='won'``, ``wonTenantId`` and ``goLiveAt`` directly.
+
+        Required: ``partnerId``, ``tenantId`` (the zero-padded tenant id, e.g. ``000363``),
+        ``dealType``, ``actualAcvCents``, ``prospectName``, ``prospectCountry``, ``planId``.
+        ``attributionSource`` becomes required when ``dealType='admin_attach'``, which also
+        wants ``reason`` + ``approvedBy`` (two-eye).
+
+        It MUTATES SHARED STAGING DATA — it attaches a real tenant. Always release it with
+        :meth:`SaPartnersClient.terminate_attribution` BEFORE the partner is deleted; see that
+        method for why the order cannot be undone.
+        """
+        return await self.post(
+            f"{_DEALS_PATH}/assign-tenant",
+            json=payload,
+            expected_status=expected_status,
+            max_response_time_ms=SETUP_RESPONSE_TIME_MS,
+            timeout=SETUP_HTTP_TIMEOUT_S,
+        )
 
     async def list_deals(
         self,
@@ -272,6 +392,75 @@ class SaDealsClient(BaseClient):
             expected_status=expected_status,
         )
 
+    async def set_mark_won_approver(
+        self,
+        deal_id: str,
+        approver_id: str,
+        *,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """PUT the ONE SA user allowed to mark this deal won.
+
+        Separate from the approval chain: a deal carries its own ``markWonApproverId``, and
+        ``POST /win`` by anyone else is refused with 403 "Only the assigned mark-won approver
+        can mark this deal won" (BE change seen 2026-10-16). Global Approval Settings assign a
+        default, but NOT when that person registered the deal — the detail page then reads
+        "Nobody can mark this deal won until an SA user is assigned as its mark-won approver",
+        so the assignment is made per deal here rather than relying on the global setting.
+        Returns the raw response so callers can treat a refusal as non-fatal.
+        """
+        return await self.put(
+            f"{_DEALS_PATH}/{deal_id}/mark-won-approver",
+            json={"approverId": approver_id},
+            expected_status=expected_status,
+        )
+
+    async def set_conflict_resolver(
+        self,
+        deal_id: str,
+        resolver_id: str,
+        *,
+        expected_status: int | tuple[int, ...] | None = None,
+    ) -> httpx.Response:
+        """PUT the SA user who will resolve this flagged deal's conflict.
+
+        A role of its own, separate from both the approval chain and the mark-won approver:
+        ``POST /resolve-conflict`` by anyone else is refused with 403 "Only the assigned
+        conflict resolver can resolve this conflict" (seen 2026-10-20). Per the DTO the
+        resolver may not be "a registrant of any participating deal" — in automation the
+        main SA client registers every deal of a conflict, so the QA approver is the one
+        eligible resolver. Returns the raw response so callers can treat a refusal as
+        non-fatal.
+        """
+        return await self.put(
+            f"{_DEALS_PATH}/{deal_id}/conflict/resolver",
+            json={"resolverId": resolver_id},
+            expected_status=expected_status,
+        )
+
+    async def _pin_conflict_resolver(self, deal_id: str) -> None:
+        """Make the QA approver this conflict's resolver (best-effort).
+
+        Assigned BY the QA approver, mirroring :meth:`_pin_mark_won_approver`: the registrant
+        is the one actor the BE refuses for these per-deal roles.
+        """
+        if not (self.approver_user_id and self.approver_client):
+            return
+        with contextlib.suppress(Exception):
+            await self.approver_client.set_conflict_resolver(deal_id, self.approver_user_id)
+
+    async def _pin_mark_won_approver(self, deal_id: str) -> None:
+        """Make the QA approver the one actor allowed to win this deal (best-effort).
+
+        Assigned BY the QA approver, not by this client: the SA who registered the deal is
+        refused with 403 "You registered this deal; another SA user must assign its mark-won
+        approver" (2026-10-16), and in automation this client is always the registrant.
+        """
+        if not (self.approver_user_id and self.approver_client):
+            return
+        with contextlib.suppress(Exception):
+            await self.approver_client.set_mark_won_approver(deal_id, self.approver_user_id)
+
     async def raw_approve_deal(
         self,
         deal_id: str,
@@ -389,8 +578,14 @@ class SaDealsClient(BaseClient):
         400 illegal transition). On success ``status`` → ``won``, ``actualAcvCents`` is
         stored, tenant provisioning is kicked off (async, downstream) and a
         ``partner.deal.won`` audit event is written. HTTP 201 / body statusCode 200.
+
+        Winning is gated the same way approving is: only the deal's assigned mark-won
+        approver may call it, and that may not be whoever registered the deal. So the QA
+        approver is assigned first and makes the call — ``raw_win_deal`` deliberately skips
+        both, so the negative tests still see the untouched behaviour.
         """
-        response = await self.post(
+        await self._pin_mark_won_approver(deal_id)
+        response = await (self.approver_client or self).post(
             f"{_DEALS_PATH}/{deal_id}/win",
             json=win_intake,
             expected_status=expected_status,
@@ -422,9 +617,15 @@ class SaDealsClient(BaseClient):
 
         Precondition: the deal must be ``approved`` (losing a ``registered`` deal is a
         400 illegal transition). On success ``status`` → ``lost``. HTTP 201.
+
+        Gated by the SAME role as winning: only the deal's assigned mark-won approver may
+        close it either way — 403 "Only the assigned mark-won approver can mark this deal
+        lost" (seen 2026-10-20). So, exactly like :meth:`win_deal`, the QA approver is
+        assigned first and makes the call. ``raw_lose_deal`` skips both on purpose.
         """
+        await self._pin_mark_won_approver(deal_id)
         body: dict[str, Any] = {} if notes is None else {"notes": notes}
-        response = await self.post(
+        response = await (self.approver_client or self).post(
             f"{_DEALS_PATH}/{deal_id}/lose",
             json=body,
             expected_status=expected_status,
@@ -459,8 +660,13 @@ class SaDealsClient(BaseClient):
         ``decision`` ∈ resolved_for_partner / resolved_against_partner. On success
         ``conflictStatus`` becomes the decision and ``conflictResolution`` is stamped
         (decision, reasoning, resolvedBy, resolvedAt) — and is immutable thereafter.
+
+        Only the assigned conflict resolver may call it, so the QA approver is assigned as
+        resolver first and makes the call. ``raw_resolve_conflict`` skips both on purpose,
+        so the negative tests still see the untouched behaviour.
         """
-        response = await self.post(
+        await self._pin_conflict_resolver(deal_id)
+        response = await (self.approver_client or self).post(
             f"{_DEALS_PATH}/{deal_id}/resolve-conflict",
             json={"decision": decision, "reasoning": reasoning},
             expected_status=expected_status,
